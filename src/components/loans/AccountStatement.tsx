@@ -50,6 +50,21 @@ const abonoDetalle = (abono: CapitalPaymentEntry): string => [
   abono.reason || '',
 ].filter(Boolean).join(' · ');
 
+/**
+ * Lo que YA se abonó a una cuota que quedó a medias.
+ *
+ * PEDIDO (2026-11-30): "en ver recibos te decía no solo cuánto faltaba sino cuánto se había
+ * abonado". La tabla solo enseñaba el "Falta", así que para saber cuánto entró había que
+ * restarlo de cabeza. Se prefiere lo que diga el reparto (`paid`) y, si no viene, se deduce de
+ * lo que vale la cuota menos lo que falta: las dos cifras de la misma fila siempre cuadran.
+ */
+const abonadoDe = (esperado: unknown, falta: unknown, pagado?: unknown): number => {
+  const cobrado = Number(pagado) || 0;
+  if (cobrado > 0.005) return Math.round(cobrado * 100) / 100;
+  const resto = Math.max(0, (Number(esperado) || 0) - (Number(falta) || 0));
+  return Math.round(resto * 100) / 100;
+};
+
 interface Payment {
   id: string;
   loan_id: string;
@@ -2952,7 +2967,10 @@ export const AccountStatement: React.FC<AccountStatementProps> = ({
                           </div>
                         ` : ''}
                         ${installment.isPartial && installment.remainingPayment > 0 ? `
-                          <div style="font-size: 10px; color: #ea580c; margin-top: 2px;">
+                          <div style="font-size: 10px; color: #4b5563; margin-top: 2px;">
+                            Abonado: ${formatCurrency(abonadoDe(installment.monthlyPayment, installment.remainingPayment, installment.actualPaymentAmount))}
+                          </div>
+                          <div style="font-size: 10px; color: #ea580c;">
                             Falta: ${formatCurrency(installment.remainingPayment)}
                           </div>
                         ` : ''}
@@ -2965,7 +2983,10 @@ export const AccountStatement: React.FC<AccountStatementProps> = ({
                       <td style="padding: 6px; text-align: left; border: 1px solid #ddd; ${installment.isPaid ? 'color: #16a34a; text-decoration: line-through;' : installment.isPartial ? 'color: #ea580c;' : ''}">
                         ${formatCurrency(installment.principalPayment)}
                         ${installment.isPartial && installment.remainingPrincipal > 0 ? `
-                          <div style="font-size: 10px; color: #ea580c; margin-top: 2px;">
+                          <div style="font-size: 10px; color: #4b5563; margin-top: 2px;">
+                            Abonado: ${formatCurrency(abonadoDe(installment.principalPayment, installment.remainingPrincipal, installment.principalPaid))}
+                          </div>
+                          <div style="font-size: 10px; color: #ea580c;">
                             Falta: ${formatCurrency(installment.remainingPrincipal)}
                           </div>
                         ` : ''}
@@ -2973,7 +2994,10 @@ export const AccountStatement: React.FC<AccountStatementProps> = ({
                       <td style="padding: 6px; text-align: left; border: 1px solid #ddd; ${installment.isPaid ? 'color: #16a34a; text-decoration: line-through;' : installment.isPartial ? 'color: #ea580c;' : ''}">
                         ${formatCurrency(installment.interestPayment)}
                         ${installment.isPartial && installment.remainingInterest > 0 ? `
-                          <div style="font-size: 10px; color: #ea580c; margin-top: 2px;">
+                          <div style="font-size: 10px; color: #4b5563; margin-top: 2px;">
+                            Abonado: ${formatCurrency(abonadoDe(installment.interestPayment, installment.remainingInterest, installment.interestPaid))}
+                          </div>
+                          <div style="font-size: 10px; color: #ea580c;">
                             Falta: ${formatCurrency(installment.remainingInterest)}
                           </div>
                         ` : ''}
@@ -3450,8 +3474,13 @@ export const AccountStatement: React.FC<AccountStatementProps> = ({
                                 </div>
                               )}
                               {installment.isPartial && installment.remainingPayment > 0 && (
-                                <div className="text-xs text-orange-600 mt-1">
-                                  Falta: {formatCurrency(installment.remainingPayment)}
+                                <div className="text-xs mt-1 space-y-0.5">
+                                  <div className="text-gray-600">
+                                    Abonado: {formatCurrency(abonadoDe(installment.monthlyPayment, installment.remainingPayment, installment.actualPaymentAmount))}
+                                  </div>
+                                  <div className="text-orange-600 font-semibold">
+                                    Falta: {formatCurrency(installment.remainingPayment)}
+                                  </div>
                                 </div>
                               )}
                               {/* La cuota se acreditó completa; parte se perdonó como descuento. */}
@@ -3466,8 +3495,13 @@ export const AccountStatement: React.FC<AccountStatementProps> = ({
                                 {formatCurrency(installment.principalPayment)}
                               </div>
                               {installment.isPartial && installment.remainingPrincipal > 0 && (
-                                <div className="text-xs text-orange-600 mt-1">
-                                  Falta: {formatCurrency(installment.remainingPrincipal)}
+                                <div className="text-xs mt-1 space-y-0.5">
+                                  <div className="text-gray-600">
+                                    Abonado: {formatCurrency(abonadoDe(installment.principalPayment, installment.remainingPrincipal, installment.principalPaid))}
+                                  </div>
+                                  <div className="text-orange-600">
+                                    Falta: {formatCurrency(installment.remainingPrincipal)}
+                                  </div>
                                 </div>
                               )}
                             </td>
@@ -3476,8 +3510,13 @@ export const AccountStatement: React.FC<AccountStatementProps> = ({
                                 {formatCurrency(installment.interestPayment)}
                               </div>
                               {installment.isPartial && installment.remainingInterest > 0 && (
-                                <div className="text-xs text-orange-600 mt-1">
-                                  Falta: {formatCurrency(installment.remainingInterest)}
+                                <div className="text-xs mt-1 space-y-0.5">
+                                  <div className="text-gray-600">
+                                    Abonado: {formatCurrency(abonadoDe(installment.interestPayment, installment.remainingInterest, installment.interestPaid))}
+                                  </div>
+                                  <div className="text-orange-600">
+                                    Falta: {formatCurrency(installment.remainingInterest)}
+                                  </div>
                                 </div>
                               )}
                             </td>

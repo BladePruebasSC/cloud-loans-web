@@ -12,6 +12,7 @@
 // regulares: es la misma separación que ya hace `PaymentForm` al recalcular `paid_amount`.
 
 import { addPeriodsToDate, formatDateLocalIso, getFirstDueDateIso, parseIsoDateLocal } from './frequencyUtils';
+import { splitChargeAndRegularPayments } from './chargeAwarePayments';
 
 const round2 = (v: number) => Math.round((Number(v) || 0) * 100) / 100;
 const dateOnly = (v: unknown) => String(v ?? '').split('T')[0];
@@ -37,6 +38,10 @@ export interface RawPayment {
   principal_amount?: number | null;
   interest_amount?: number | null;
   due_date?: string | null;
+  /** Día en que se cobró. Ordena el reparto cuando hay varios pagos en una misma fecha. */
+  payment_date?: string | null;
+  /** Un pago 'failed' no cobró nada. */
+  status?: string | null;
   /**
    * Pago anulado por una extensión de plazo: ya no se aplica a ninguna cuota.
    *
@@ -146,6 +151,34 @@ export const computeInstallmentDues = (
   });
 
   // --------------------------------------------------------------------------
+  // QUÉ DINERO ES DE CARGO Y QUÉ DINERO ES DE CUOTA (2026-11-30)
+  // --------------------------------------------------------------------------
+  // FALLO REPORTADO: "algunas veces se realiza un pago y sigue diciendo que falta un monto aun
+  // cuando el pago fue para completar".
+  //
+  // Un pago se daba por de CARGO solo de mirar su desglose: capital y nada de interés. Pero el
+  // pago que COMPLETA una cuota parcial casi nunca lleva interés —el parcial anterior ya lo
+  // cubrió—, así que caía en el montón de los cargos. Y si ese día no hay ningún cargo, ese
+  // montón no lo lee nadie: el dinero no se aplicaba a ninguna fila y la cuota seguía diciendo
+  // que faltaba justo lo que se acababa de pagar.
+  //
+  // El reparto lo hace ahora el util compartido: de cada fecha, los CARGOS cobran primero —hasta
+  // lo que valen, nunca más— y todo lo demás es dinero de cuotas. Es la misma regla que ya usaba
+  // el estado de cuenta, y de paso deja fuera los pagos fallidos.
+  const chargeTotalByDue = new Map<string, number>();
+  for (const r of rows) {
+    if (!r.isCharge || !r.dueDate) continue;
+    chargeTotalByDue.set(r.dueDate, round2((chargeTotalByDue.get(r.dueDate) || 0) + r.total));
+  }
+  const reparto = splitChargeAndRegularPayments(payments || [], chargeTotalByDue);
+
+  /** Dinero de CUOTAS cobrado con cada fecha de vencimiento (sin lo que se llevaron los cargos). */
+  const regularPaidByDue = new Map<string, number>();
+  for (const entry of reparto.regular) {
+    regularPaidByDue.set(entry.dueDate, round2((regularPaidByDue.get(entry.dueDate) || 0) + entry.amount));
+  }
+
+  // --------------------------------------------------------------------------
   // INDEFINIDOS: los períodos que no tienen fila (2026-09-08)
   // --------------------------------------------------------------------------
   // FALLO REPORTADO: "los préstamos indefinidos que tienen varias cuotas pendientes, en pago
@@ -209,18 +242,7 @@ export const computeInstallmentDues = (
     if (first && (base > 0.005 || indefinite.interestForDue)) {
       // Cuánto se ha abonado a cada período. Los pagos de CARGO (sin interés) no cuentan: un
       // cargo es otra obligación y vence el día que se creó, no en una fecha de la rejilla.
-      const paidByDue = new Map<string, number>();
-      for (const p of payments || []) {
-        if (p.superseded_at) continue;
-        const due = dateOnly(p.due_date);
-        if (!due) continue;
-        const principal = Number(p.principal_amount ?? p.amount ?? 0) || 0;
-        const interest = Number(p.interest_amount ?? 0) || 0;
-        if (principal > 0.005 && interest < 0.01) continue; // abono a un cargo
-        const gross = Number(p.amount ?? 0) || round2(principal + interest);
-        paidByDue.set(due, round2((paidByDue.get(due) || 0) + gross));
-      }
-      const periodoCubierto = (iso: string) => (paidByDue.get(iso) || 0) + 0.005 >= baseFor(iso);
+      const periodoCubierto = (iso: string) => (regularPaidByDue.get(iso) || 0) + 0.005 >= baseFor(iso);
 
       const covered = new Set(nonCharges.map(r => r.dueDate));
       let quedaAlgoPendiente = false;
@@ -256,18 +278,13 @@ export const computeInstallmentDues = (
     }
   }
 
-  // Pagos disponibles por (fecha, tipo). Un pago sin interés se considera de cargo.
+  // Pagos disponibles por (fecha, tipo), ya repartidos arriba.
   const pool = new Map<string, number>();
-  for (const p of payments || []) {
-    if (p.superseded_at) continue; // anulado por una extensión de plazo
-    const due = dateOnly(p.due_date);
-    if (!due) continue;
-    const principal = Number(p.principal_amount ?? p.amount ?? 0) || 0;
-    const interest = Number(p.interest_amount ?? 0) || 0;
-    const gross = Number(p.amount ?? 0) || round2(principal + interest);
-    const isChargePayment = principal > 0 && interest < 0.01;
-    const key = `${due}|${isChargePayment ? 'charge' : 'regular'}`;
-    pool.set(key, round2((pool.get(key) || 0) + gross));
+  for (const [due, amount] of reparto.chargePaidByDue) {
+    if (amount > 0.005) pool.set(`${due}|charge`, round2(amount));
+  }
+  for (const [due, amount] of regularPaidByDue) {
+    if (amount > 0.005) pool.set(`${due}|regular`, round2(amount));
   }
 
   // Reparto en cascada dentro de cada (fecha, tipo), por número de cuota.

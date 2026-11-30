@@ -20,6 +20,7 @@ import { formatDateStringForSantoDomingo, getCurrentDateInSantoDomingo } from '@
 import { buildIndefiniteInterestResolver, resolveIndefiniteCapital, type CapitalPaymentLike } from '@/utils/indefiniteInterest';
 import { interleaveCapitalPayments, type CapitalPaymentEntry } from '@/utils/capitalPaymentRows';
 import { allocatePaymentsToPeriods, isChargePayment, splitChargeAndRegularPayments } from '@/utils/chargeAwarePayments';
+import { installmentProgress } from '@/utils/installmentProgress';
 import { computeLoanBalanceBreakdown } from '@/utils/loanBalanceBreakdown';
 import { chargeRowKey, chargeSequenceByRow } from '@/utils/loanChargeRows';
 import { getInstallmentLabel, getInstallmentsLabel } from '@/utils/frequencyUtils';
@@ -689,7 +690,9 @@ export const InstallmentsTable: React.FC<InstallmentsTableProps> = ({
       // Esto asegura que cuando se elimina un pago, las cuotas se actualicen correctamente
       const { data: allPaymentsForStatus, error: paymentsStatusError } = await supabase
         .from('payments')
-        .select('id, principal_amount, interest_amount, payment_date, amount, due_date, late_fee')
+        // `status` entra en la consulta para que un pago fallido no cobre nada: el reparto
+        // compartido los deja fuera, pero solo si la columna viene.
+        .select('id, principal_amount, interest_amount, payment_date, amount, due_date, late_fee, status')
         .eq('loan_id', loanId)
         .order('payment_date', { ascending: true });
 
@@ -982,59 +985,63 @@ export const InstallmentsTable: React.FC<InstallmentsTableProps> = ({
             }
           }
 
-          const assignedPaymentIdsForCharges = new Set<string>();
+          // CÓMO SE REPARTE LO COBRADO ENTRE UN CARGO Y LA CUOTA DEL MISMO DÍA (2026-11-30).
+          //
+          // Antes esto se decidía a tanteos: mismo día, sin interés y "monto razonable" (hasta un
+          // 110% del cargo). Con eso, un cobro que pagaba el cargo Y ADEMÁS parte de la cuota no
+          // se le acreditaba a ninguno de los dos —era "poco razonable" para el cargo y el cargo
+          // se quedaba con el pago entero para la cuota—, y un cargo a medio pagar no decía
+          // cuánto llevaba. El reparto es ahora el del util compartido, el mismo del estado de
+          // cuenta: de cada fecha los CARGOS cobran primero, hasta lo que valen y nunca más, y
+          // todo lo demás es dinero de cuotas.
+          const chargeTotalByDue = new Map<string, number>();
+          for (const c of chargeInstallments) {
+            const d = c.due_date?.split('T')[0];
+            if (!d) continue;
+            const total = Number(c.total_amount ?? c.amount ?? c.principal_amount) || 0;
+            chargeTotalByDue.set(d, round2((chargeTotalByDue.get(d) || 0) + total));
+          }
+          const repartoDelDia = splitChargeAndRegularPayments(sortedPayments as any, chargeTotalByDue);
 
-          // Procesar cada cargo (orden: por número de cuota, así el primer cargo con mismo due_date recibe el pago primero)
+          /** Lo que queda por repartir entre los cargos de cada fecha (van en orden). */
+          const dineroDeCargoPorFecha = new Map(repartoDelDia.chargePaidByDue);
+          /** Lo que le toca a las CUOTAS de cada fecha: lo cobrado menos lo que tomó el cargo. */
+          const dineroDeCuotaPorFecha = new Map<string, number>();
+          const primerCobroDeCuota = new Map<string, string | null>();
+          for (const e of repartoDelDia.regular) {
+            dineroDeCuotaPorFecha.set(e.dueDate, round2((dineroDeCuotaPorFecha.get(e.dueDate) || 0) + e.amount));
+            if (!primerCobroDeCuota.has(e.dueDate)) primerCobroDeCuota.set(e.dueDate, e.paidDate);
+          }
+
+          // Los cargos ya vienen en orden (por fecha y por número), así que el primero de una
+          // misma fecha cobra primero, como antes.
           for (const chargeInst of chargeInstallments) {
-            const chargeTotal = chargeInst.total_amount || chargeInst.amount || chargeInst.principal_amount;
-            const chargeDueDate = chargeInst.due_date?.split('T')[0];
-            accumulatedPrincipal = 0;
+            const chargeTotal = round2(Number(chargeInst.total_amount ?? chargeInst.amount ?? chargeInst.principal_amount) || 0);
+            const chargeDueDate = chargeInst.due_date?.split('T')[0] || '';
+            const disponible = round2(dineroDeCargoPorFecha.get(chargeDueDate) || 0);
+            const cobrado = round2(Math.min(disponible, chargeTotal));
+            dineroDeCargoPorFecha.set(chargeDueDate, round2(Math.max(0, disponible - cobrado)));
 
-            // Buscar pagos que correspondan a este cargo y no estén ya asignados a otro cargo
-            for (let pIdx = 0; pIdx < sortedPayments.length && accumulatedPrincipal < chargeTotal * 0.99; pIdx++) {
-              const payment = sortedPayments[pIdx];
-              if (assignedPaymentIdsForCharges.has(payment.id)) continue;
+            const estado = installmentProgress(chargeTotal, cobrado);
+            chargeInst.is_paid = estado.isPaid;
+            chargeInst.paid_amount = estado.paid;
+            chargeInst.remaining_amount = estado.remaining;
+            chargeInst.is_partial = estado.isPartial;
 
-              const paymentDueDate = (payment.due_date as string)?.split('T')[0] || (payment.due_date as string);
-              const hasNoInterest = (payment.interest_amount || 0) < 0.01;
-              const reasonableAmount = (payment.principal_amount || payment.amount || 0) <= chargeTotal * 1.1;
-              const paymentMatchesCharge = paymentDueDate === chargeDueDate && hasNoInterest && reasonableAmount;
-
-              if (paymentMatchesCharge) {
-                const paymentAmount = payment.principal_amount || payment.amount || 0;
-                const remainingCharge = chargeTotal - accumulatedPrincipal;
-
-                if (paymentAmount > 0 && paymentAmount <= remainingCharge * 1.1) {
-                  assignedPaymentIdsForCharges.add(payment.id);
-                  accumulatedPrincipal += paymentAmount;
-
-                  if (accumulatedPrincipal >= chargeTotal * 0.99) {
-                    break;
-                  }
-                }
-              }
-            }
-
-            // Marcar el cargo como pagado si se acumuló suficiente monto
-            if (accumulatedPrincipal >= chargeTotal * 0.99) {
-              chargeInst.is_paid = true;
-              // Buscar la fecha del primer pago de este cargo
+            if (cobrado > 0.01) {
               const paymentForCharge = sortedPayments.find(p => {
                 const paymentDueDate = (p.due_date as string)?.split('T')[0] || (p.due_date as string);
                 return paymentDueDate === chargeDueDate;
               });
-              if (paymentForCharge) {
-                chargeInst.paid_date = paymentForCharge.payment_date?.split('T')[0] || paymentForCharge.payment_date || null;
-              }
+              chargeInst.paid_date = paymentForCharge
+                ? (paymentForCharge.payment_date?.split('T')[0] || paymentForCharge.payment_date || null)
+                : null;
             } else {
-              chargeInst.is_paid = false;
               chargeInst.paid_date = null;
             }
           }
 
           // SEGUNDO: Procesar todas las cuotas regulares (excluyendo cargos)
-          // Usar el mismo set de pagos ya asignados a cargos para no contarlos en cuotas regulares
-          const paymentsAssignedToCharges = assignedPaymentIdsForCharges;
 
           accumulatedPrincipal = 0;
           accumulatedInterest = 0;
@@ -1070,23 +1077,35 @@ export const InstallmentsTable: React.FC<InstallmentsTableProps> = ({
             let totalPaidForDue = 0;
             let firstPaidDate: string | null = null;
             if (dueKey) {
-              const paymentsForThisDue = sortedPayments.filter(p => {
-                if (paymentsAssignedToCharges.has(p.id)) return false;
-                const pDue = (p.due_date as any)?.split?.('T')?.[0] || (p.due_date as any) || null;
-                return pDue === dueKey;
-              });
-
-              totalPaidForDue = round2(paymentsForThisDue.reduce((s, p) => s + (Number(p.amount || 0) || 0), 0));
-              const first = paymentsForThisDue[0];
-              firstPaidDate = first ? (first.payment_date?.split('T')[0] || first.payment_date || null) : null;
+              // Lo que le entró a la cuota es lo cobrado ese día MENOS lo que se llevaron los
+              // cargos de esa misma fecha. Antes se descartaba el pago ENTERO si algún cargo lo
+              // había tomado, así que un cobro que pagaba el cargo y parte de la cuota no le
+              // dejaba nada a la cuota.
+              totalPaidForDue = round2(dineroDeCuotaPorFecha.get(dueKey) || 0);
+              firstPaidDate = primerCobroDeCuota.get(dueKey) || null;
             }
 
-            if (totalPaidForDue + 0.05 >= expectedTotal && expectedTotal > 0) {
+            // LO ABONADO Y LO QUE FALTA (2026-11-30).
+            //
+            // PEDIDO: "la de ver cuotas, en pendientes, si había recibido un pago te decía
+            // cuánto estaba pendiente con un color". Aquí solo se decidía `is_paid`, así que una
+            // cuota con un abono salía "Pendiente", sin color y sin rastro de lo abonado: la
+            // fila no decía ni cuánto entró ni cuánto falta. `paid_amount` de la base no sirve
+            // para una cuota regular (esa columna solo la mantienen los cargos), así que las dos
+            // cifras salen del mismo reparto con el que ya se decidía si estaba pagada.
+            const estado = installmentProgress(expectedTotal, totalPaidForDue);
+            regularInst.paid_amount = estado.paid;
+            regularInst.remaining_amount = estado.remaining;
+            regularInst.is_partial = estado.isPartial;
+
+            if (estado.isPaid) {
               regularInst.is_paid = true;
               regularInst.paid_date = firstPaidDate;
             } else {
               regularInst.is_paid = false;
-              regularInst.paid_date = null;
+              // Una cuota a medias también se cobró un día: el estado dice "Parcial", así que la
+              // fecha no se confunde con una cuota saldada.
+              regularInst.paid_date = estado.isPartial ? firstPaidDate : null;
             }
           }
         }
@@ -1902,7 +1921,7 @@ export const InstallmentsTable: React.FC<InstallmentsTableProps> = ({
                             </div>
                             {(installment.remaining_amount || 0) > 0.01 && (installment.paid_amount || 0) > 0.01 && (
                               <div className="text-xs mt-1 space-y-0.5">
-                                <div className="text-gray-600">Pagado: RD${formatCurrencyNumber(installment.paid_amount || 0)}</div>
+                                <div className="text-gray-600">Abonado: RD${formatCurrencyNumber(installment.paid_amount || 0)}</div>
                                 <div className="text-orange-600 font-semibold">Falta: RD${formatCurrencyNumber(installment.remaining_amount || 0)}</div>
                               </div>
                             )}
@@ -1993,7 +2012,7 @@ export const InstallmentsTable: React.FC<InstallmentsTableProps> = ({
                               <div>RD${formatCurrencyNumber(installment.amount || 0)}</div>
                               {(installment.remaining_amount || 0) > 0.01 && (installment.paid_amount || 0) > 0.01 && (
                                 <div className="text-xs mt-1">
-                                  <div className="text-gray-600">Pagado: RD${formatCurrencyNumber(installment.paid_amount || 0)}</div>
+                                  <div className="text-gray-600">Abonado: RD${formatCurrencyNumber(installment.paid_amount || 0)}</div>
                                   <div className="text-orange-600 font-semibold">Falta: RD${formatCurrencyNumber(installment.remaining_amount || 0)}</div>
                                 </div>
                               )}
