@@ -19,6 +19,12 @@
 //     (incluye cuotas ya pagadas) mientras la vista previa mostraba "cuotas pendientes +
 //     adicionales". Con cuotas pagadas, el número mostrado y el aplicado no coincidían.
 //
+//  4. CREÍA EN LA MARCA `is_paid` (2026-12-02). Esa marca se queda atrás —un pago avanzado, un
+//     cobro que salda varias cuotas, un recálculo— y las tablas de amortización hace tiempo que
+//     no le hacen caso: miran el dinero. Aquí una cuota cobrada salía como pendiente, su capital
+//     se volvía a repartir y al guardar se BORRABAN sus pagos. Ahora "pagada" es lo que diga
+//     `computeInstallmentDues`: la marca de la base O el dinero que ya la cubre.
+//
 // Ahora se re-amortiza el CAPITAL PENDIENTE sobre las cuotas pendientes + las adicionales,
 // respetando el tipo de amortización, y las cuotas pagadas no se tocan (son historia).
 
@@ -251,9 +257,42 @@ export const computeExtendedSchedule = (input: RescheduleInput): ExtendedSchedul
   const ignorePriorPayments = input.ignorePriorPartialPayments === true;
   const canDetectCharges = periodRate > 0;
   const regular = (input.installments || []).filter(i => !(canDetectCharges && isChargeInstallment(i)));
-  const paid = regular.filter(i => !!i.is_paid);
+
+  // ----- QUÉ CUOTAS ESTÁN PAGADAS: LO DICE EL DINERO -----
+  //
+  // FALLO REPORTADO (2026-12-02): "arregla también lo de extender plazos porque está dando unas
+  // informaciones erróneas". En un préstamo de RD$45,000 con 4 cuotas cobradas y balance de
+  // RD$16,350, la vista previa decía: "Cuotas Pagadas (no se tocan): 1", "Cuotas Pendientes: 5",
+  // "Capital a Repartir: RD$37,500", "Nuevo Balance: RD$40,875" y "Abonos que se eliminan:
+  // −RD$24,525" —¡con CERO cuotas adicionales!—, cuando no agregar ninguna cuota no debería
+  // cambiar absolutamente nada.
+  //
+  // CAUSA: aquí "pagada" era la marca `is_paid` de la base, y esa marca se queda atrás (un pago
+  // avanzado, un cobro que salda varias cuotas, un recálculo). Las tablas de amortización hace
+  // tiempo que no le hacen caso: miran el DINERO. Así que el formulario de extensión veía un
+  // préstamo que no existe —casi todo pendiente— y proponía volver a cobrar lo ya cobrado.
+  //
+  // `computeInstallmentDues` es la misma función que usan "Ver cuotas", el pago avanzado y la
+  // ruta de cobro: una cuota está pagada si la base la marcó O si el dinero ya la cubrió.
+  const keyOf = (i: InstallmentInput) => i.id ?? `${i.installment_number}`;
+  const dues = computeInstallmentDues(
+    (input.installments || []).map(i => ({
+      id: keyOf(i),
+      installment_number: i.installment_number,
+      due_date: i.due_date,
+      total_amount: i.total_amount ?? i.amount ?? 0,
+      principal_amount: i.principal_amount ?? 0,
+      interest_amount: i.interest_amount ?? 0,
+      is_paid: i.is_paid ?? false,
+    })),
+    input.payments || [],
+  );
+  const dueByKey = new Map(dues.map(d => [d.id, d]));
+  const estaPagada = (i: InstallmentInput): boolean => !!i.is_paid || !!dueByKey.get(keyOf(i))?.isPaid;
+
+  const paid = regular.filter(estaPagada);
   const pending = regular
-    .filter(i => !i.is_paid)
+    .filter(i => !estaPagada(i))
     .sort((a, b) => dateOnly(a.due_date).localeCompare(dateOnly(b.due_date)) || a.installment_number - b.installment_number);
 
   // Capital ya asignado a cuotas pagadas + abonos directos a capital
@@ -264,34 +303,10 @@ export const computeExtendedSchedule = (input: RescheduleInput): ExtendedSchedul
 
   const pendingCountAfter = pending.length + additionalCount;
 
-  // ----- Lo ya abonado en cada cuota pendiente -----
-  // Se calcula con `computeInstallmentDues`, la MISMA función que usan el pago avanzado y la
-  // ruta de cobro. Tener aquí una tercera forma de decir "cuánto se pagó a esta cuota" era
-  // pedir que los tres números discreparan.
-  const paidByInstallmentId = new Map<string, number>();
-  if (input.payments?.length) {
-    for (const due of computeInstallmentDues(
-      (input.installments || []).map(i => ({
-        id: i.id ?? `${i.installment_number}`,
-        installment_number: i.installment_number,
-        due_date: i.due_date,
-        total_amount: i.total_amount ?? i.amount ?? 0,
-        principal_amount: i.principal_amount ?? 0,
-        interest_amount: i.interest_amount ?? 0,
-        is_paid: i.is_paid ?? false,
-      })),
-      input.payments,
-    )) {
-      paidByInstallmentId.set(due.id, due.paid);
-    }
-  }
-
   /** Lo abonado a la cuota que ocupa la posición `slot`. Las nuevas siempre 0. */
   const alreadyPaidAt = (slot: number): number => {
     if (slot >= pending.length) return 0;
-    const id = pending[slot].id;
-    if (!id) return 0;
-    return round2(paidByInstallmentId.get(id) ?? 0);
+    return round2(dueByKey.get(keyOf(pending[slot]))?.paid ?? 0);
   };
 
   // ----- Fechas -----

@@ -37,7 +37,8 @@ import {
   type WaiverTargetRow,
 } from '@/utils/lateFeeWaiver';
 import { describeSupabaseError } from '@/utils/supabaseErrors';
-import { computeExtendedSchedule } from '@/utils/loanRescheduling';
+import { computeExtendedSchedule, isChargeInstallment } from '@/utils/loanRescheduling';
+import { isChargePayment } from '@/utils/chargeAwarePayments';
 import { computeInstallmentDues, type RawPayment } from '@/utils/installmentDues';
 import {
   computeCapitalPaymentPreview, countOverdueDues, pendingCapitalForPayment, periodInterestFor,
@@ -369,7 +370,10 @@ export const LoanUpdateForm: React.FC<LoanUpdateFormProps> = ({
         supabase.from('installments').select('*')
           .eq('loan_id', loan.id).order('installment_number', { ascending: true }),
         supabase.from('payments')
-          .select('amount, principal_amount, interest_amount, due_date, superseded_at')
+          // `payment_date` ordena el reparto cuando hay varios cobros en la misma fecha y
+          // `status` deja fuera los pagos fallidos: sin esas dos columnas el reparto compartido
+          // no puede hacer ni lo uno ni lo otro (2026-12-02).
+          .select('amount, principal_amount, interest_amount, due_date, payment_date, status, superseded_at')
           .eq('loan_id', loan.id),
         supabase.from('capital_payments').select('amount, capital_before, capital_after, created_at').eq('loan_id', loan.id),
       ]);
@@ -3002,22 +3006,35 @@ export const LoanUpdateForm: React.FC<LoanUpdateFormProps> = ({
               if (schedule.discardedPaymentDueDates.length > 0) {
                 const { data: toDelete, error: readError } = await supabase
                   .from('payments')
-                  .select('id, amount, due_date')
+                  .select('id, amount, due_date, principal_amount, interest_amount')
                   .eq('loan_id', loan.id)
                   .in('due_date', schedule.discardedPaymentDueDates);
                 if (readError) throw readError;
 
-                discardedPayments = (toDelete || []).map(p => ({
+                // Un CARGO puede vencer el mismo día que una cuota pendiente, y el cobro del
+                // cargo NO es un abono a esa cuota: la vista previa ya los separa, pero borrar
+                // por fecha se llevaba por delante el pago del cargo y el cargo volvía a salir
+                // sin pagar. Se borra por ID y solo lo que es dinero de cuota (2026-12-02).
+                const fechasConCargo = new Set(
+                  (installments || [])
+                    .filter(inst => isChargeInstallment(inst as never))
+                    .map(inst => String(inst.due_date || '').split('T')[0]),
+                );
+                const aBorrar = (toDelete || []).filter(
+                  p => !(fechasConCargo.has(String(p.due_date || '').split('T')[0]) && isChargePayment(p)),
+                );
+
+                discardedPayments = aBorrar.map(p => ({
                   amount: Number(p.amount) || 0,
                   due_date: String(p.due_date || '').split('T')[0],
                 }));
 
-                if (discardedPayments.length > 0) {
+                if (aBorrar.length > 0) {
                   const { error: deleteError } = await supabase
                     .from('payments')
                     .delete()
                     .eq('loan_id', loan.id)
-                    .in('due_date', schedule.discardedPaymentDueDates);
+                    .in('id', aBorrar.map(p => p.id));
                   if (deleteError) throw deleteError;
                 }
               }
