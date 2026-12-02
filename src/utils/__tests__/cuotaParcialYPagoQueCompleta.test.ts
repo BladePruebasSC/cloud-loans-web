@@ -17,7 +17,7 @@
 //      hay ningún cargo, ese montón no lo lee nadie: el dinero no se aplicaba y la cuota seguía
 //      diciendo que faltaba justo lo que se acababa de pagar.
 import { describe, it, expect } from 'vitest';
-import { installmentProgress, TOLERANCIA_CENTAVOS } from '../installmentProgress';
+import { installmentProgress, installmentSplitProgress, TOLERANCIA_CENTAVOS } from '../installmentProgress';
 import { computeInstallmentDues, type RawInstallment, type RawPayment } from '../installmentDues';
 
 // La cuota quincenal del préstamo del reporte: 8,400 = 7,734.07 de capital + 665.93 de interés.
@@ -196,5 +196,85 @@ describe('Cuando un cargo cae el mismo día que una cuota', () => {
     const rows = computeInstallmentDues(CUOTA_Y_CARGO, [pagoDeCuota]);
     expect(fila(rows, 'c2').pending).toBe(0);
     expect(fila(rows, 'cargo9').pending).toBe(2500);
+  });
+});
+
+// ============================================================================
+// EL DESGLOSE DEL PAGO NO DECIDE SI LA CUOTA ESTÁ SALDADA
+// ============================================================================
+// FALLO REPORTADO (2026-12-02): "la tabla de amortización de recibos o estado de cuenta está
+// dando problemas, cuando se completa un pago está marcando que faltan aun ya saldada la cuota.
+// Como ves, la de ver cuota ya dice pagada (correcto) y la de ver recibos dice que aún faltan".
+//
+// La fila del estado de cuenta llegaba a contradecirse sola: "Abonado: RD$8,175.00" junto a
+// "Falta: RD$394.27" en una cuota de RD$8,175.00. Lo pendiente se medía PARTE POR PARTE contra el
+// desglose guardado en el pago, y lo que sobraba del capital no tapaba el hueco del interés.
+describe('El estado de cuenta: el dinero manda, no el desglose', () => {
+  // La cuota de la captura: 8,175 = 7,500 de capital + 675 de interés.
+  const CAPITAL_CUOTA = 7500;
+  const INTERES_CUOTA = 675;
+  const MONTO_CUOTA = 8175;
+
+  it('EL CASO DE LA CAPTURA: cobrada entera, no falta nada de ninguna parte', () => {
+    // El pago quedó anotado como 7,894.27 de capital y 280.73 de interés —no calza con el
+    // desglose de la cuota—, pero el dinero es 8,175: la cuota está saldada.
+    const estado = installmentSplitProgress(CAPITAL_CUOTA, INTERES_CUOTA, MONTO_CUOTA);
+    expect(estado.isPaid).toBe(true);
+    expect(estado.isPartial).toBe(false);
+    expect(estado.remaining).toBe(0);
+    expect(estado.remainingPrincipal).toBe(0);
+    expect(estado.remainingInterest).toBe(0);   // antes: 394.27
+    // Y lo abonado se enseña como lo reparte el sistema: primero el interés.
+    expect(estado.interestPaid).toBe(INTERES_CUOTA);
+    expect(estado.principalPaid).toBe(CAPITAL_CUOTA);
+  });
+
+  it('Una fila nunca puede decirse que no a sí misma', () => {
+    // Pase lo que pase con el desglose, si está saldada no falta nada; y si falta, las partes
+    // suman exactamente lo que falta.
+    for (const cobrado of [0, 100, 675, 5000, 8174.97, 8175, 9000]) {
+      const e = installmentSplitProgress(CAPITAL_CUOTA, INTERES_CUOTA, cobrado);
+      if (e.isPaid) {
+        expect(e.remaining, `cobrado ${cobrado}`).toBe(0);
+        expect(e.remainingPrincipal + e.remainingInterest, `cobrado ${cobrado}`).toBe(0);
+      } else {
+        expect(e.remainingPrincipal + e.remainingInterest, `cobrado ${cobrado}`).toBe(e.remaining);
+      }
+    }
+  });
+
+  it('A medias: el interés primero y el resto al capital', () => {
+    const estado = installmentSplitProgress(CAPITAL_CUOTA, INTERES_CUOTA, 5000);
+    expect(estado.isPartial).toBe(true);
+    expect(estado.interestPaid).toBe(675);
+    expect(estado.principalPaid).toBe(4325);
+    expect(estado.remainingInterest).toBe(0);
+    expect(estado.remainingPrincipal).toBe(3175);
+    expect(estado.remaining).toBe(3175);        // 8,175 − 5,000
+  });
+
+  it('Un abono que ni llega al interés deja el capital entero', () => {
+    const estado = installmentSplitProgress(CAPITAL_CUOTA, INTERES_CUOTA, 400);
+    expect(estado.interestPaid).toBe(400);
+    expect(estado.principalPaid).toBe(0);
+    expect(estado.remainingInterest).toBe(275);
+    expect(estado.remainingPrincipal).toBe(7500);
+    expect(estado.remaining).toBe(7775);
+  });
+
+  it('Un cargo no tiene interés: todo lo cobrado es capital', () => {
+    const estado = installmentSplitProgress(2500, 0, 1000);
+    expect(estado.principalPaid).toBe(1000);
+    expect(estado.interestPaid).toBe(0);
+    expect(estado.remainingPrincipal).toBe(1500);
+    expect(estado.isPartial).toBe(true);
+  });
+
+  it('Si la fila dice que la cuota vale otra cosa, manda la fila', () => {
+    // La última cuota suele llevar el ajuste de centavos: el monto guardado es el que vale.
+    const estado = installmentSplitProgress(CAPITAL_CUOTA, INTERES_CUOTA, 8100, 8100);
+    expect(estado.expected).toBe(8100);
+    expect(estado.isPaid).toBe(true);
+    expect(estado.remaining).toBe(0);
   });
 });

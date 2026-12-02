@@ -40,6 +40,7 @@ import {
 } from '@/utils/chargeAwarePayments';
 import { computeLoanBalanceBreakdown } from '@/utils/loanBalanceBreakdown';
 import { chargeLabelFor, chargeSequenceByRow, installmentNumbersWithCharges } from '@/utils/loanChargeRows';
+import { installmentProgress, installmentSplitProgress } from '@/utils/installmentProgress';
 import { PiggyBank } from 'lucide-react';
 
 /** "Capital: RD$150,000.00 → RD$100,000.00 · motivo" de un abono a capital. */
@@ -2251,10 +2252,42 @@ export const AccountStatement: React.FC<AccountStatementProps> = ({
         actualPaymentAmount = 0;
       }
 
+      // ----------------------------------------------------------------------
+      // LO QUE SALDA UNA CUOTA ES EL DINERO, NO CÓMO SE PARTIÓ EL PAGO (2026-12-02)
+      // ----------------------------------------------------------------------
+      // FALLO REPORTADO: "cuando se completa un pago está marcando que faltan aun ya saldada la
+      // cuota... la de ver cuota ya dice pagada (correcto) y la de ver recibos dice que aún
+      // faltan". La fila se contradecía a sí misma: "Abonado: RD$8,175.00" y "Falta: RD$394.27"
+      // sobre una cuota de RD$8,175.00.
+      //
+      // CAUSA: lo pendiente se medía PARTE POR PARTE contra el desglose GUARDADO en el pago. Un
+      // pago de 8,175 anotado como 7,894.27 de capital y 280.73 de interés deja el capital
+      // cubierto de sobra y el interés corto en 394.27: la cuota salía "Parcial" aunque el dinero
+      // la cubriera entera, porque lo que sobraba del capital no tapaba el hueco del interés. Y
+      // ese desglose se desvía con cualquier cosa —un abono a capital, un interés contado por
+      // días, una cuota recalculada—, así que el fallo aparecía "algunas veces".
+      //
+      // El desglose de un pago es contabilidad; lo que salda una cuota es el DINERO. Así que el
+      // estado sale del dinero —igual que en "Ver Cuotas", que es la que estaba bien— y lo
+      // abonado a cada parte se reparte como en todo el sistema: primero su interés y el resto a
+      // capital. Así la fila siempre cuadra consigo misma.
+      const centavos = (v: number) => Math.round((Number(v) || 0) * 100) / 100;
+      const cobradoDeLaCuota = actualPaymentAmount > 0.005
+        ? centavos(actualPaymentAmount)
+        : centavos(principalPaidForThisInstallment + interestPaidForThisInstallment);
+      const progresoDeLaCuota = installmentSplitProgress(
+        originalPrincipal, originalInterest, cobradoDeLaCuota, monthlyPayment,
+      );
+      const valeLaCuota = progresoDeLaCuota.expected;
+
+      // Lo abonado a cada parte, repartido del dinero que entró y no del desglose guardado.
+      interestPaidForThisInstallment = progresoDeLaCuota.interestPaid;
+      principalPaidForThisInstallment = progresoDeLaCuota.principalPaid;
+
       // Calcular saldos pendientes
-      const remainingPrincipal = Math.max(0, originalPrincipal - principalPaidForThisInstallment);
-      const remainingInterest = Math.max(0, originalInterest - interestPaidForThisInstallment);
-      const remainingPayment = remainingPrincipal + remainingInterest;
+      const remainingPrincipal = progresoDeLaCuota.remainingPrincipal;
+      const remainingInterest = progresoDeLaCuota.remainingInterest;
+      const remainingPayment = progresoDeLaCuota.remaining;
 
       // Determinar estado de la cuota y fecha de pago
       // Si encontramos un pago para esta cuota (aunque no esté marcada como pagada), considerarla pagada
@@ -2266,7 +2299,9 @@ export const AccountStatement: React.FC<AccountStatementProps> = ({
         // Si es un cargo, verificar si el total pagado cubre el cargo completo
         if (isCharge && realInstallment) {
           const chargeTotal = realInstallment.total_amount || realInstallment.amount || monthlyPayment;
-          if (actualPaymentAmount >= chargeTotal * 0.99) {
+          // Centavos de tolerancia, no el 1% del monto: en un cargo de 50,000 ese 1% perdonaba
+          // 500 pesos y los hacía desaparecer de la tabla.
+          if (installmentProgress(chargeTotal, actualPaymentAmount).isPaid) {
             paymentStatus = 'paid';
             if (foundPayment && !displayPaidDate) {
               displayPaidDate = foundPayment.payment_date?.split('T')[0] || foundPayment.payment_date;
@@ -2304,7 +2339,9 @@ export const AccountStatement: React.FC<AccountStatementProps> = ({
         // Si es un cargo, verificar si el total pagado cubre el cargo completo
         if (isCharge && realInstallment) {
           const chargeTotal = realInstallment.total_amount || realInstallment.amount || monthlyPayment;
-          if (actualPaymentAmount >= chargeTotal * 0.99) {
+          // Centavos de tolerancia, no el 1% del monto: en un cargo de 50,000 ese 1% perdonaba
+          // 500 pesos y los hacía desaparecer de la tabla.
+          if (installmentProgress(chargeTotal, actualPaymentAmount).isPaid) {
             paymentStatus = 'paid';
             if (foundPayment && !displayPaidDate) {
               displayPaidDate = foundPayment.payment_date?.split('T')[0] || foundPayment.payment_date;
@@ -2324,32 +2361,25 @@ export const AccountStatement: React.FC<AccountStatementProps> = ({
             });
           }
         } else {
-          // Para cuotas regulares, verificar si el capital e interés acumulados cubren la cuota completa
-          const expectedPrincipal = originalPrincipal;
-          const expectedInterest = originalInterest;
-          
-          if (principalPaidForThisInstallment >= expectedPrincipal * 0.99 && 
-              interestPaidForThisInstallment >= expectedInterest * 0.99) {
+          // La cuota está saldada cuando el DINERO la cubre, no cuando el desglose guardado del
+          // pago calza parte por parte con el de la cuota (ver la nota de más arriba).
+          if (progresoDeLaCuota.isPaid) {
             paymentStatus = 'paid';
             if (foundPayment && !displayPaidDate) {
               displayPaidDate = foundPayment.payment_date?.split('T')[0] || foundPayment.payment_date;
             }
-            console.log(`🔍 Cuota ${i} - Marcada como pagada basándose en acumulación:`, {
-              principalPaid: principalPaidForThisInstallment,
-              interestPaid: interestPaidForThisInstallment,
-              expectedPrincipal,
-              expectedInterest,
-              actualAmount: actualPaymentAmount,
+            console.log(`🔍 Cuota ${i} - Saldada: el dinero cubre la cuota`, {
+              cobrado: cobradoDeLaCuota,
+              vale: valeLaCuota,
               paymentDate: foundPayment?.payment_date,
               displayPaidDate
             });
-          } else if (principalPaidForThisInstallment > 0 || interestPaidForThisInstallment > 0) {
+          } else if (progresoDeLaCuota.isPartial) {
             paymentStatus = 'partial';
             console.log(`🔍 Cuota ${i} - Parcialmente pagada:`, {
-              principalPaid: principalPaidForThisInstallment,
-              interestPaid: interestPaidForThisInstallment,
-              expectedPrincipal,
-              expectedInterest
+              cobrado: cobradoDeLaCuota,
+              vale: valeLaCuota,
+              falta: progresoDeLaCuota.remaining
             });
           }
         }
@@ -2480,7 +2510,11 @@ export const AccountStatement: React.FC<AccountStatementProps> = ({
       });
 
       // Determinar el monto a mostrar: si hay un pago encontrado (pagada o no), usar el monto real, sino usar el monto de la cuota
-      const displayAmount = (paymentStatus === 'paid' && actualPaymentAmount > 0) ? actualPaymentAmount : monthlyPayment;
+      // Nunca por encima de lo que vale la cuota: si un solo cobro pagó el cargo Y la cuota, el
+      // monto asignado es mayor que la cuota y la columna llegaba a enseñar un importe inflado.
+      const displayAmount = (paymentStatus === 'paid' && actualPaymentAmount > 0)
+        ? Math.min(centavos(actualPaymentAmount), valeLaCuota)
+        : monthlyPayment;
       
       console.log(`🔍 Cuota ${i} - Monto a mostrar:`, {
         isPaid,

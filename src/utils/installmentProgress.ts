@@ -49,3 +49,55 @@ export const installmentProgress = (expected: unknown, paid: unknown): Installme
     isPartial: !isPaid && cobrado > 0.01,
   };
 };
+
+export interface InstallmentSplitProgress extends InstallmentProgress {
+  /** De lo cobrado, lo que le tocó al capital */
+  principalPaid: number;
+  /** De lo cobrado, lo que le tocó al interés */
+  interestPaid: number;
+  remainingPrincipal: number;
+  remainingInterest: number;
+}
+
+/**
+ * Lo mismo, pero repartido entre el capital y el interés de la cuota.
+ *
+ * FALLO REPORTADO (2026-12-02): "cuando se completa un pago está marcando que faltan aun ya
+ * saldada la cuota... la de ver cuota ya dice pagada (correcto) y la de ver recibos dice que aún
+ * faltan". La fila del estado de cuenta llegaba a contradecirse: "Abonado: RD$8,175.00" y
+ * "Falta: RD$394.27" sobre una cuota de RD$8,175.00.
+ *
+ * CAUSA: lo pendiente se medía PARTE POR PARTE contra el desglose GUARDADO en el pago. Un pago de
+ * 8,175 anotado como 7,894.27 de capital y 280.73 de interés deja el capital cubierto de sobra y
+ * el interés corto en 394.27, y lo que sobraba del capital no tapaba el hueco del interés. Ese
+ * desglose se desvía con cualquier cosa —un abono a capital, un interés contado por días, una
+ * cuota recalculada—, de ahí el "algunas veces".
+ *
+ * El desglose de un pago es contabilidad; lo que SALDA una cuota es el dinero. Así que aquí el
+ * estado lo decide el dinero y el reparto se hace como en todo el sistema: primero el interés de
+ * la cuota y el resto a su capital. Y si la cuota quedó saldada, no falta nada de ninguna de las
+ * dos partes: una fila nunca puede decirse que no a sí misma.
+ */
+export const installmentSplitProgress = (
+  expectedPrincipal: unknown,
+  expectedInterest: unknown,
+  paid: unknown,
+  /** Lo que vale la cuota, si no es exactamente capital + interés (lo que diga la fila). */
+  expectedTotal?: unknown,
+): InstallmentSplitProgress => {
+  const capital = round2(expectedPrincipal);
+  const interes = round2(expectedInterest);
+  const vale = (Number(expectedTotal) || 0) > 0.005 ? round2(expectedTotal) : round2(capital + interes);
+  const base = installmentProgress(vale, paid);
+
+  const interestPaid = Math.min(interes, base.paid);
+  const principalPaid = Math.min(capital, round2(base.paid - interestPaid));
+
+  return {
+    ...base,
+    principalPaid,
+    interestPaid,
+    remainingPrincipal: base.isPaid ? 0 : round2(Math.max(0, capital - principalPaid)),
+    remainingInterest: base.isPaid ? 0 : round2(Math.max(0, interes - interestPaid)),
+  };
+};
