@@ -122,6 +122,20 @@ export interface ExtendedSchedule {
   description: string;
 }
 
+/**
+ * ¿Esta extensión de plazo no cambia nada? Con cero cuotas adicionales, no.
+ *
+ * PEDIDO (2026-12-02): "cambia que el botón guardar esté activo sin haber hecho ningún cambio,
+ * esto está permitiendo que el usuario pueda guardar extensiones con 0 plazos". Guardar una
+ * extensión de cero cuotas no alarga el préstamo, pero sí rehace el reparto, reescribe el plazo
+ * y la fecha fin y descarta los abonos de las cuotas pendientes.
+ *
+ * El botón y el guardado preguntan los dos por aquí, así que no pueden discrepar. Acepta el
+ * texto del formulario: el campo guarda lo que se escriba.
+ */
+export const isNoOpExtension = (additionalCount: unknown): boolean =>
+  Math.floor(Number(additionalCount) || 0) < 1;
+
 /** ¿La fila es un CARGO? (sin interés y principal = total) */
 export const isChargeInstallment = (inst: InstallmentInput): boolean => {
   const interest = Math.abs(Number(inst.interest_amount || 0));

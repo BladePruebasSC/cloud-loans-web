@@ -32,7 +32,7 @@ import { isChargePayment, paymentGross, splitChargeAndRegularPayments } from '@/
 import { paymentCashReceived } from '@/utils/paymentDiscount';
 import { getFrequencyLabel } from '@/utils/frequencyUtils';
 import { chargeTotalsByDueDate, paidPeriodsFromMoney } from '@/utils/loanPaidTotals';
-import { capitalPaymentLockFor } from '@/utils/capitalPaymentLock';
+import { capitalPaymentLockFor, termExtensionLockFor } from '@/utils/capitalPaymentLock';
 
 interface Payment {
   id: string;
@@ -158,6 +158,14 @@ export const PaymentActions: React.FC<PaymentActionsProps> = ({
    * borrarlo dejaría el abono apoyado en un historial que ya no existe. Primero se borra el abono.
    */
   const [hasLaterCapitalPayment, setHasLaterCapitalPayment] = useState(false);
+  /**
+   * Hay una EXTENSIÓN DE PLAZO registrada después de este pago.
+   *
+   * PEDIDO (2026-12-02): "después de una extensión de plazo que los pagos previos a esta
+   * modificación no se puedan eliminar". La extensión rehace el tramo pendiente contando lo que
+   * esos pagos dejaron cobrado, así que quitarles uno después descuadra el reparto entero.
+   */
+  const [hasLaterTermExtension, setHasLaterTermExtension] = useState(false);
   /** Ya se sabe si este pago se puede eliminar (evita enseñar un motivo antes de comprobarlo). */
   const [deleteCheckDone, setDeleteCheckDone] = useState(false);
   const [forceDelete, setForceDelete] = useState(false);
@@ -218,11 +226,24 @@ export const PaymentActions: React.FC<PaymentActionsProps> = ({
           .select('id, created_at')
           .eq('loan_id', payment.loan_id);
 
-        const bloqueo = capitalPaymentLockFor(
-          { ...(payment as any), created_at: propio?.created_at ?? (payment as any)?.created_at },
-          abonos || [],
-        );
+        const instanteDelPago = {
+          ...(payment as any),
+          created_at: propio?.created_at ?? (payment as any)?.created_at,
+        };
+
+        const bloqueo = capitalPaymentLockFor(instanteDelPago, abonos || []);
         setHasLaterCapitalPayment(bloqueo.locked);
+
+        // Lo mismo con las extensiones de plazo, que viven en el historial del préstamo. Si la
+        // tabla no está disponible no se bloquea nada: un bloqueo de más deja al usuario sin
+        // salida, y el histórico sigue protegido por "solo se puede eliminar el último pago".
+        const { data: extensiones } = await supabase
+          .from('loan_history')
+          .select('id, created_at')
+          .eq('loan_id', payment.loan_id)
+          .eq('change_type', 'term_extension');
+
+        setHasLaterTermExtension(termExtensionLockFor(instanteDelPago, extensiones || []).locked);
         setDeleteCheckDone(true);
       } catch (error) {
         console.error('🔍 Error en verificación:', error);
@@ -366,6 +387,29 @@ export const PaymentActions: React.FC<PaymentActionsProps> = ({
         if (bloqueo.locked) {
           toast.error(
             `No se puede eliminar este pago porque hay un abono a capital del ${bloqueo.capitalPaymentDay} que se calculó sobre él. Elimine primero el abono a capital.`
+          );
+          setLoading(false);
+          setShowDeleteModal(false);
+          return;
+        }
+      }
+
+      // Y lo mismo con una EXTENSIÓN DE PLAZO posterior (2026-12-02): rehízo el tramo pendiente
+      // contando lo que este pago dejó cobrado, así que borrarlo ahora descuadra el reparto.
+      const { data: extensionesDelPrestamo, error: extCheckError } = await supabase
+        .from('loan_history')
+        .select('id, created_at')
+        .eq('loan_id', payment.loan_id)
+        .eq('change_type', 'term_extension');
+
+      if (!extCheckError) {
+        const bloqueoExtension = termExtensionLockFor(
+          { ...(payment as any), ...(filaDelPago || {}) },
+          extensionesDelPrestamo || [],
+        );
+        if (bloqueoExtension.locked) {
+          toast.error(
+            `No se puede eliminar este pago: el plazo del préstamo se extendió el ${bloqueoExtension.termExtensionDay} contando este pago. Las cuotas se repartieron de nuevo a partir de él.`
           );
           setLoading(false);
           setShowDeleteModal(false);
@@ -1465,9 +1509,11 @@ export const PaymentActions: React.FC<PaymentActionsProps> = ({
                 ? 'El préstamo está saldado'
                 : hasLaterCapitalPayment
                   ? 'Hay un abono a capital posterior: elimínelo primero'
-                  : !isLatestPayment
-                    ? 'Solo se puede eliminar el último pago'
-                    : null;
+                  : hasLaterTermExtension
+                    ? 'El préstamo se extendió después de este pago'
+                    : !isLatestPayment
+                      ? 'Solo se puede eliminar el último pago'
+                      : null;
             return (
               <DropdownMenuItem
                 disabled={!!motivo}

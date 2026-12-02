@@ -1,8 +1,14 @@
 // ============================================================================
-// QUÉ PAGOS BLOQUEA UN ABONO A CAPITAL
+// QUÉ PAGOS NO SE PUEDEN ELIMINAR (abono a capital · extensión de plazo)
 // ============================================================================
 // LA REGLA (2026-10-19): "después de realizar el abono a capital no debe permitir eliminar pagos
 // previos a este, pero lo demás debe trabajar como siempre".
+//
+// LA MISMA REGLA, PARA LA EXTENSIÓN DE PLAZO (2026-12-02): "después de una extensión de plazo que
+// los pagos previos a esta modificación no se puedan eliminar". Una extensión rehace el tramo
+// pendiente a partir de lo que esos pagos dejaron cobrado: cuántas cuotas están saldadas, cuánto
+// capital queda y en cuántas cuotas se reparte. Borrar uno de ellos después deja el préstamo
+// repartido sobre un historial que ya no existe.
 //
 // Un abono a capital se calcula sobre el capital que quedaba TRAS los pagos que había en ese
 // momento: borrar uno de esos pagos dejaría el abono apoyado en un historial que ya no existe.
@@ -85,6 +91,34 @@ const msOf = (value?: string | null): number | null => {
 };
 
 /**
+ * El día del primer hecho que deja a este pago "debajo", o `null` si no hay ninguno.
+ *
+ * Es la misma comparación para el abono a capital y para la extensión de plazo: los dos se
+ * apoyan en el historial de pagos que había en su momento.
+ */
+const diaDelHechoQueBloquea = (
+  payment: PaymentForCapitalLock | null | undefined,
+  events: CapitalPaymentForLock[] | null | undefined,
+): string | null => {
+  const paymentDay = santoDomingoDay(paymentInstantValue(payment));
+  if (!paymentDay) return null;
+
+  for (const hecho of events || []) {
+    const hechoDay = santoDomingoDay(hecho?.created_at);
+    if (!hechoDay) continue;                 // Un hecho sin fecha no bloquea nada.
+    if (paymentDay > hechoDay) continue;     // El pago es de un día POSTERIOR: no le afecta.
+    if (paymentDay < hechoDay) return hechoDay;
+
+    // Mismo día: la hora solo vale si las dos salen del mismo reloj (el de la base).
+    const pagoMs = msOf(payment?.created_at);
+    const hechoMs = msOf(hecho?.created_at);
+    if (pagoMs !== null && hechoMs !== null && pagoMs < hechoMs) return hechoDay;
+  }
+
+  return null;
+};
+
+/**
  * ¿Este pago quedó "debajo" de un abono a capital? Solo entonces no se puede eliminar.
  *
  * No consulta la base: recibe los abonos del préstamo ya leídos.
@@ -93,24 +127,33 @@ export function capitalPaymentLockFor(
   payment: PaymentForCapitalLock | null | undefined,
   capitalPayments: CapitalPaymentForLock[] | null | undefined,
 ): CapitalPaymentLock {
-  const paymentDay = santoDomingoDay(paymentInstantValue(payment));
-  if (!paymentDay) return { locked: false, capitalPaymentDay: null };
+  const capitalPaymentDay = diaDelHechoQueBloquea(payment, capitalPayments);
+  return { locked: capitalPaymentDay !== null, capitalPaymentDay };
+}
 
-  for (const abono of capitalPayments || []) {
-    const abonoDay = santoDomingoDay(abono?.created_at);
-    if (!abonoDay) continue;                 // Un abono sin fecha no bloquea nada.
-    if (paymentDay > abonoDay) continue;     // El pago es de un día POSTERIOR: no le afecta.
-    if (paymentDay < abonoDay) {
-      return { locked: true, capitalPaymentDay: abonoDay };
-    }
+export interface TermExtensionLock {
+  /** El pago es anterior a una extensión de plazo: no se puede eliminar. */
+  locked: boolean;
+  /** Día de la extensión que lo bloquea (YYYY-MM-DD), para poder decirlo en pantalla. */
+  termExtensionDay: string | null;
+}
 
-    // Mismo día: la hora solo vale si las dos salen del mismo reloj (el de la base).
-    const pagoMs = msOf(payment?.created_at);
-    const abonoMs = msOf(abono?.created_at);
-    if (pagoMs !== null && abonoMs !== null && pagoMs < abonoMs) {
-      return { locked: true, capitalPaymentDay: abonoDay };
-    }
-  }
-
-  return { locked: false, capitalPaymentDay: null };
+/**
+ * ¿Este pago es anterior a una EXTENSIÓN DE PLAZO? Entonces tampoco se puede eliminar.
+ *
+ * PEDIDO (2026-12-02): "después de una extensión de plazo que los pagos previos a esta
+ * modificación no se puedan eliminar". La extensión rehace el tramo pendiente contando lo que
+ * esos pagos dejaron cobrado —qué cuotas están saldadas, cuánto capital queda y entre cuántas
+ * cuotas se reparte—, así que quitarles uno después descuadra todo el reparto. Los pagos
+ * REGISTRADOS DESPUÉS de la extensión se eliminan como cualquier otro.
+ *
+ * No consulta la base: recibe las extensiones del préstamo ya leídas (las entradas de
+ * `loan_history` con `change_type = 'term_extension'`).
+ */
+export function termExtensionLockFor(
+  payment: PaymentForCapitalLock | null | undefined,
+  termExtensions: CapitalPaymentForLock[] | null | undefined,
+): TermExtensionLock {
+  const termExtensionDay = diaDelHechoQueBloquea(payment, termExtensions);
+  return { locked: termExtensionDay !== null, termExtensionDay };
 }

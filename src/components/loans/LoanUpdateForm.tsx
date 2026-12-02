@@ -37,7 +37,7 @@ import {
   type WaiverTargetRow,
 } from '@/utils/lateFeeWaiver';
 import { describeSupabaseError } from '@/utils/supabaseErrors';
-import { computeExtendedSchedule, isChargeInstallment } from '@/utils/loanRescheduling';
+import { computeExtendedSchedule, isChargeInstallment, isNoOpExtension } from '@/utils/loanRescheduling';
 import { isChargePayment } from '@/utils/chargeAwarePayments';
 import { computeInstallmentDues, type RawPayment } from '@/utils/installmentDues';
 import {
@@ -2930,6 +2930,15 @@ export const LoanUpdateForm: React.FC<LoanUpdateFormProps> = ({
           {
             const additionalMonths = data.additional_months || 0;
 
+            // Sin cuotas adicionales no hay extensión que guardar: el botón ya viene desactivado,
+            // y aquí se corta por si acaso (2026-12-02). Guardarla rehacía el reparto, reescribía
+            // el plazo y la fecha fin y descartaba abonos, sin alargar el préstamo.
+            if (isNoOpExtension(additionalMonths)) {
+              toast.error('Escribe cuántas cuotas se agregan: una extensión de 0 cuotas no cambia el plazo');
+              setLoading(false);
+              return;
+            }
+
             // CORRECCIÓN (2026-08-31): antes solo se INSERTABAN las cuotas nuevas, calculadas con
             // una cuota distinta a la del resto del préstamo. El capital quedaba sobre-repartido
             // (p. ej. 6 × 1,666.67 + 2 × 2,000 = 14,000 en un préstamo de 10,000) y `total_amount`
@@ -5800,6 +5809,18 @@ export const LoanUpdateForm: React.FC<LoanUpdateFormProps> = ({
                               Cada cuota que agregues equivale a <strong>1 {getFrequencyLabel(loan.payment_frequency, false)}</strong>,
                               que es la frecuencia de pago de este préstamo.
                             </FormDescription>
+                            {/* PEDIDO (2026-12-02): "cambia que el botón guardar esté activo sin
+                                haber hecho ningún cambio, esto está permitiendo que el usuario
+                                pueda guardar extensiones con 0 plazos". Una extensión de cero
+                                cuotas no extiende nada: rehace el reparto, reescribe el plazo y
+                                la fecha fin, y descarta los abonos de las cuotas pendientes. Todo
+                                eso sin que el préstamo cambie de plazo. */}
+                            {isNoOpExtension(field.value) && (
+                              <div className="bg-amber-50 border border-amber-200 rounded-lg p-2 text-xs text-amber-800">
+                                Escribe al menos <strong>1 cuota</strong>: una extensión de 0 cuotas no alarga el
+                                préstamo y no se puede guardar.
+                              </div>
+                            )}
                             <FormMessage />
                           </FormItem>
                         )}
@@ -6160,9 +6181,11 @@ export const LoanUpdateForm: React.FC<LoanUpdateFormProps> = ({
                     <Button 
                       type="submit" 
                       disabled={
-                        loading || 
+                        loading ||
                         (form.watch('update_type') === 'capital_payment' && overdueInstallmentsCount > 0) ||
-                        (form.watch('update_type') === 'pay_charges' && (selectedCharges.length === 0 || chargePaymentAmount <= 0))
+                        (form.watch('update_type') === 'pay_charges' && (selectedCharges.length === 0 || chargePaymentAmount <= 0)) ||
+                        // Una extensión de plazo sin cuotas adicionales no es un cambio (2026-12-02).
+                        (form.watch('update_type') === 'term_extension' && isNoOpExtension(form.watch('additional_months')))
                       }
                     >
                       {loading ? 'Procesando...' : 'Guardar Cambios'}
