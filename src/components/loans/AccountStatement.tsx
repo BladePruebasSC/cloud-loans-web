@@ -1714,7 +1714,10 @@ export const AccountStatement: React.FC<AccountStatementProps> = ({
     // Obtener todos los pagos del préstamo para calcular saldos pendientes
     const { data: payments, error } = await supabase
       .from('payments')
-      .select('id, principal_amount, interest_amount, payment_date, amount, due_date')
+      // `status` y `superseded_at` entran en la consulta para que un pago fallido o anulado por
+      // una extensión de plazo no salde nada: el reparto compartido los deja fuera, pero solo si
+      // las columnas vienen.
+      .select('id, principal_amount, interest_amount, payment_date, amount, due_date, status, superseded_at')
       .eq('loan_id', loanData.id)
       .order('payment_date', { ascending: true });
 
@@ -1726,6 +1729,11 @@ export const AccountStatement: React.FC<AccountStatementProps> = ({
     const assignedPaymentIds = new Set<string>();
     // Mapa para rastrear qué pago está asignado a qué cuota
     const paymentToInstallmentMap = new Map<string, number>();
+    // Lo que de verdad se le cobró a cada cuota regular (y el día), repartido con las mismas
+    // reglas que "Ver cuotas". Lo llena el reparto de los préstamos a plazo fijo: el dinero de una
+    // cuota no depende de a qué pago quedó apuntada la fila (2026-12-02).
+    const dineroDeCuotaPorNumero = new Map<number, number>();
+    const fechaDeCobroPorNumero = new Map<number, string | null>();
 
     const isChargeInstallment = (inst: any) => {
       const interest = Math.abs(Number(inst?.interest_amount || 0));
@@ -1882,9 +1890,7 @@ export const AccountStatement: React.FC<AccountStatementProps> = ({
     } else {
       // Para préstamos no indefinidos, PRIMERO procesar todos los cargos, LUEGO las cuotas regulares
       // Esto asegura que los pagos se asignen correctamente a los cargos antes que a las cuotas regulares
-      let paymentIndex = 0;
       let accumulatedPrincipal = 0;
-      let accumulatedInterest = 0;
       
       // PRIMERO: Procesar TODOS los cargos (en cualquier orden de cuota)
       const chargeInstallments: number[] = [];
@@ -2005,9 +2011,6 @@ export const AccountStatement: React.FC<AccountStatementProps> = ({
       // CORRECCIÓN: Usar los valores reales de cada cuota (principal_amount e interest_amount)
       // no calcular promedios, para que coincida con InstallmentsTable
       accumulatedPrincipal = 0;
-      accumulatedInterest = 0;
-      let firstPaymentDateForInstallment: string | null = null;
-      paymentIndex = 0; // Resetear el índice para procesar desde el inicio
 
       // CORRECCIÓN CLAVE (INDEFINIDOS):
       // No acumular/redistribuir un pago grande entre múltiples cuotas.
@@ -2035,71 +2038,73 @@ export const AccountStatement: React.FC<AccountStatementProps> = ({
         // Saltar la lógica de acumulación (no aplica a indefinidos)
       } else {
       
-      for (const { installmentNumber: i, installment: regularInst } of regularInstallments) {
-        // CORRECCIÓN: Usar los valores reales de cada cuota (principal_amount e interest_amount)
-        const expectedPrincipal = regularInst.principal_amount || 0;
-        const expectedInterest = regularInst.interest_amount || 0;
-        
-        // Resetear la fecha del primer pago para esta cuota
-        firstPaymentDateForInstallment = null;
-        
-        // Acumular pagos hasta que se complete esta cuota (excluyendo pagos ya asignados a cargos)
-        while (paymentIndex < sortedPayments.length && 
-               (accumulatedPrincipal < expectedPrincipal * 0.99 || accumulatedInterest < expectedInterest * 0.99)) {
-          const payment = sortedPayments[paymentIndex];
-          
-          // CORRECCIÓN: Saltar pagos que ya fueron asignados a cargos
-          if (paymentsAssignedToCharges.has(payment.id)) {
-            paymentIndex++;
-            continue;
-          }
-          
-          // Si el pago ya fue asignado a otro cargo, saltarlo
-          if (assignedPaymentIds.has(payment.id)) {
-            paymentIndex++;
-            continue;
-          }
-          
-          // Pagos sin interés: solo aplicarlos a esta cuota si due_date coincide con la cuota (así no se aplican pagos de cargos a cuotas regulares)
-          const instDueDate = (regularInst.due_date || '').split('T')[0];
-          const paymentDueDate = (payment.due_date as string)?.split('T')[0] || '';
-          if ((payment.interest_amount || 0) < 0.01 && paymentDueDate !== instDueDate) {
-            paymentIndex++;
-            continue;
-          }
-          
-          // Guardar la fecha del primer pago de esta cuota
-          if (firstPaymentDateForInstallment === null) {
-            firstPaymentDateForInstallment = payment.payment_date?.split('T')[0] || payment.payment_date || null;
-          }
-          
-            assignedPaymentIds.add(payment.id);
-            paymentToInstallmentMap.set(payment.id, i);
-            accumulatedPrincipal += (payment.principal_amount || 0);
-            accumulatedInterest += (payment.interest_amount || 0);
-            paymentIndex++;
-            
-            console.log(`🔍 Acumulando pago para cuota ${i}:`, {
-              paymentDate: payment.payment_date,
-              principalPaid: payment.principal_amount,
-              interestPaid: payment.interest_amount,
-              accumulatedPrincipal,
-              accumulatedInterest,
-              expectedPrincipal,
-              expectedInterest
-            });
+      // ----------------------------------------------------------------------
+      // A QUÉ CUOTA LE TOCÓ CADA PAGO: LO DECIDE EL DINERO (2026-12-02)
+      // ----------------------------------------------------------------------
+      // FALLO REPORTADO: "aquí se realizaron varios pagos (avanzados) a esta cuota y en ver
+      // cuotas sale bien, pero en ver recibos no sale nada en esa cuota". La cuota #2 tenía
+      // RD$4,800 abonados —"Ver cuotas" los enseñaba, con su "Falta: RD$3,375"— y el estado de
+      // cuenta la daba por "Pendiente", la fila en blanco.
+      //
+      // CAUSA: los pagos se repartían entre las cuotas acumulando el DESGLOSE guardado de cada
+      // uno, parte por parte y con el 1% de tolerancia. Una cuota seguía pidiendo pagos mientras
+      // su interés acumulado no llegara, aunque el dinero ya la cubriera: el pago de 8,175 de la
+      // cuota #1 estaba anotado como 7,894.27 de capital y 280.73 de interés, así que a la cuota
+      // #1 le "faltaba" interés y se tragó también el abono de 4,800 de la cuota #2 —que se quedó
+      // sin nada que enseñar—. Y el desglose de un pago se desvía con cualquier cosa (un abono a
+      // capital, un interés por días, una cuota recalculada), de ahí el "algunas veces".
+      //
+      // El reparto sale ahora de las dos piezas que ya usa "Ver cuotas": los cargos de cada fecha
+      // cobran primero —hasta lo que valen— y lo demás es dinero de cuotas, que se reparte en
+      // cascada de la cuota más vieja a la más nueva. Las mismas reglas en las dos pantallas, así
+      // que no pueden volver a decir cosas distintas del mismo préstamo.
+      const valeLaCuotaDe = (inst: any) => {
+        const total = Number(inst?.amount ?? (inst as any)?.total_amount ?? 0) || 0;
+        if (total > 0.005) return total;
+        return (Number(inst?.principal_amount) || 0) + (Number(inst?.interest_amount) || 0);
+      };
+
+      const totalDeCargosPorFecha = new Map<string, number>();
+      for (const numeroDeCargo of chargeInstallments) {
+        const cargo = installmentsMap.get(numeroDeCargo);
+        if (!cargo?.due_date) continue;
+        const fecha = String(cargo.due_date).split('T')[0];
+        const vale = Number(cargo.total_amount ?? cargo.amount ?? cargo.principal_amount) || 0;
+        totalDeCargosPorFecha.set(fecha, (totalDeCargosPorFecha.get(fecha) || 0) + vale);
+      }
+
+      const { regular: dineroDeCuotas } =
+        splitChargeAndRegularPayments(sortedPayments as any[], totalDeCargosPorFecha);
+
+      const periodos = regularInstallments
+        .filter(({ installment }) => !!installment?.due_date)
+        .map(({ installmentNumber, installment }) => ({
+          dueDate: String(installment.due_date).split('T')[0],
+          expected: valeLaCuotaDe(installment),
+          installmentNumber,
+        }))
+        .sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+
+      const repartoDeCuotas = allocatePaymentsToPeriods(periodos, dineroDeCuotas);
+
+      const numeroDeCuotaPorFecha = new Map<string, number>();
+      for (const periodo of periodos) {
+        if (!numeroDeCuotaPorFecha.has(periodo.dueDate)) {
+          numeroDeCuotaPorFecha.set(periodo.dueDate, periodo.installmentNumber);
         }
-        
-        // Si se acumuló suficiente capital e interés, la cuota está completa
-        if (accumulatedPrincipal >= expectedPrincipal * 0.99 && accumulatedInterest >= expectedInterest * 0.99) {
-          // Restar el capital e interés usados para esta cuota (el excedente se usa para la siguiente)
-          accumulatedPrincipal = Math.max(0, accumulatedPrincipal - expectedPrincipal);
-          accumulatedInterest = Math.max(0, accumulatedInterest - expectedInterest);
-        } else {
-          // Si no hay suficiente acumulado, detener el procesamiento
-          // Las cuotas siguientes están pendientes
-          break;
-        }
+        const cobrado = repartoDeCuotas.paidByPeriod.get(periodo.dueDate);
+        dineroDeCuotaPorNumero.set(periodo.installmentNumber, cobrado?.paid || 0);
+        fechaDeCobroPorNumero.set(periodo.installmentNumber, cobrado?.lastPaidDate || null);
+      }
+
+      // Cada pago queda apuntado a la PRIMERA cuota que fue saldando: de ahí sale la fecha de
+      // cobro de la fila y desde ahí se mueve el capital pendiente.
+      for (const [pagoId, fecha] of repartoDeCuotas.firstPeriodByPayment.entries()) {
+        const numero = numeroDeCuotaPorFecha.get(fecha);
+        if (numero === undefined) continue;
+        if (assignedPaymentIds.has(pagoId)) continue; // ya es de un cargo
+        assignedPaymentIds.add(pagoId);
+        paymentToInstallmentMap.set(pagoId, numero);
       }
       }
     }
@@ -2252,6 +2257,13 @@ export const AccountStatement: React.FC<AccountStatementProps> = ({
         actualPaymentAmount = 0;
       }
 
+      // En los préstamos a plazo fijo, lo cobrado de una cuota REGULAR sale del reparto del
+      // dinero (más arriba) y no de sumar los pagos que quedaron apuntados a la fila: un mismo
+      // cobro puede saldar una cuota y abonar la siguiente, y la siguiente se quedaba en blanco.
+      if (!isCharge && dineroDeCuotaPorNumero.has(i)) {
+        actualPaymentAmount = dineroDeCuotaPorNumero.get(i) || 0;
+      }
+
       // ----------------------------------------------------------------------
       // LO QUE SALDA UNA CUOTA ES EL DINERO, NO CÓMO SE PARTIÓ EL PAGO (2026-12-02)
       // ----------------------------------------------------------------------
@@ -2388,6 +2400,12 @@ export const AccountStatement: React.FC<AccountStatementProps> = ({
       // Si encontramos un pago pero no hay paidDate, usar la fecha del pago
       if (foundPayment && !displayPaidDate) {
         displayPaidDate = foundPayment.payment_date?.split('T')[0] || foundPayment.payment_date;
+      }
+
+      // Una cuota puede haber cobrado del excedente de un pago apuntado a la cuota anterior: la
+      // fecha sale entonces del reparto, que sí sabe qué día entró ese dinero.
+      if (!displayPaidDate && !isCharge && actualPaymentAmount > 0.005) {
+        displayPaidDate = fechaDeCobroPorNumero.get(i) || displayPaidDate;
       }
       
       console.log(`🔍 DETERMINACIÓN DE ESTADO - Cuota ${i}:`, {

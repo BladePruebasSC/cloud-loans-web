@@ -20,6 +20,7 @@ const round2 = (v: number) => Math.round((Number.isFinite(v) ? v : 0) * 100) / 1
 const dateOnly = (v: unknown) => String(v ?? '').split('T')[0];
 
 export interface PaymentRowLike {
+  id?: string | null;
   due_date?: string | null;
   amount?: number | null;
   principal_amount?: number | null;
@@ -55,6 +56,8 @@ export interface RegularPaidEntry {
   amount: number;
   /** Día en que se cobró (para enseñar "Fecha de pago") */
   paidDate: string | null;
+  /** El pago del que salió este dinero, para poder decir después a qué cuota fue a parar */
+  id?: string | null;
 }
 
 export interface SplitResult {
@@ -115,7 +118,12 @@ export const splitChargeAndRegularPayments = (
       }
 
       if (resto > 0.005) {
-        regular.push({ dueDate: due, amount: resto, paidDate: dateOnly(p?.payment_date) || null });
+        regular.push({
+          dueDate: due,
+          amount: resto,
+          paidDate: dateOnly(p?.payment_date) || null,
+          id: p?.id ?? null,
+        });
       }
     }
   }
@@ -140,12 +148,20 @@ export interface PeriodPaid {
  *
  * Así un cliente que paga de más (o que paga con la fecha de otro período) va saldando cuotas en
  * orden, que es como se cobra una deuda.
+ *
+ * `firstPeriodByPayment` dice en qué período cayó el PRIMER peso de cada pago. Sirve para enseñar
+ * la fecha de cobro de la fila y para repartir un pago entre las cuotas que fue saldando.
  */
 export const allocatePaymentsToPeriods = (
   periods: PeriodLike[],
   entries: RegularPaidEntry[],
-): { paidByPeriod: Map<string, PeriodPaid>; leftover: number } => {
+): {
+  paidByPeriod: Map<string, PeriodPaid>;
+  leftover: number;
+  firstPeriodByPayment: Map<string, string>;
+} => {
   const paidByPeriod = new Map<string, PeriodPaid>();
+  const firstPeriodByPayment = new Map<string, string>();
   const ordenados = [...(periods || [])].sort((a, b) => a.dueDate.localeCompare(b.dueDate));
   const cola = [...(entries || [])]
     .filter(e => (Number(e?.amount) || 0) > 0.005)
@@ -167,6 +183,10 @@ export const allocatePaymentsToPeriods = (
         falta = round2(falta - toma);
         restoEntrada = round2(restoEntrada - toma);
         lastPaidDate = cola[i].paidDate || lastPaidDate;
+        const pagoId = cola[i].id;
+        if (pagoId && !firstPeriodByPayment.has(pagoId)) {
+          firstPeriodByPayment.set(pagoId, period.dueDate);
+        }
       }
       if (restoEntrada <= 0.005) {
         i++;
@@ -179,5 +199,5 @@ export const allocatePaymentsToPeriods = (
 
   let leftover = restoEntrada > 0.005 ? restoEntrada : 0;
   for (let j = i + 1; j < cola.length; j++) leftover = round2(leftover + cola[j].amount);
-  return { paidByPeriod, leftover: round2(leftover) };
+  return { paidByPeriod, leftover: round2(leftover), firstPeriodByPayment };
 };
