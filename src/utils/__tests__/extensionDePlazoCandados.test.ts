@@ -92,6 +92,44 @@ describe('una extensión de plazo congela los pagos anteriores', () => {
     expect(termExtensionLockFor(pago, extensiones).termExtensionDay).toBe('2026-12-02');
   });
 
+  it('Un pago REGISTRADO después pero con fecha de cobro anterior se elimina', () => {
+    // FALLO REPORTADO (2026-12-08): "los pagos que se realizan después de actualización de
+    // capital o extensión entonces no permite eliminarlos... el problema puede ser que los pagos
+    // no tienen horas". El cobro es del 28 de noviembre pero se anotó el 3 de diciembre, DESPUÉS
+    // de la extensión: `payment_date` decía 28-nov y el pago quedaba bloqueado sin estarlo.
+    const pago = { created_at: '2026-12-03T14:00:00.000Z', payment_date: '2026-11-28' };
+    expect(termExtensionLockFor(pago, [EXTENSION]).locked).toBe(false);
+    expect(capitalPaymentLockFor(pago, [EXTENSION]).locked).toBe(false);
+  });
+
+  it('Un pago SIN hora no se bloquea: no hay forma de saber qué fue antes', () => {
+    // Solo el día del cobro, que lo escribe el usuario: no dice cuándo entró el pago.
+    const soloElDiaDelCobro = { payment_date: '2026-11-28' };
+    expect(termExtensionLockFor(soloElDiaDelCobro, [EXTENSION]).locked).toBe(false);
+    expect(capitalPaymentLockFor(soloElDiaDelCobro, [EXTENSION]).locked).toBe(false);
+
+    // Ni siquiera con la fecha del mismo día de la extensión.
+    expect(termExtensionLockFor({ payment_date: '2026-12-02' }, [EXTENSION]).locked).toBe(false);
+  });
+
+  it('Con la hora de la base manda el instante, aunque sea el mismo día', () => {
+    // Media hora DESPUÉS de la extensión: se elimina.
+    expect(termExtensionLockFor({ created_at: '2026-12-02T18:30:00.000Z' }, [EXTENSION]).locked).toBe(false);
+    // Media hora ANTES: no se elimina.
+    expect(termExtensionLockFor({ created_at: '2026-12-02T17:30:00.000Z' }, [EXTENSION]).locked).toBe(true);
+  });
+
+  it('Con la hora del navegador se compara por día, y solo bloquea un día anterior', () => {
+    const diaAnterior = { payment_time_local: '2026-12-01T16:00:00.000Z' };
+    expect(termExtensionLockFor(diaAnterior, [EXTENSION]).locked).toBe(true);
+
+    const mismoDia = { payment_time_local: '2026-12-02T16:00:00.000Z' };
+    expect(termExtensionLockFor(mismoDia, [EXTENSION]).locked).toBe(false);
+
+    const diaSiguiente = { payment_time_local: '2026-12-03T16:00:00.000Z' };
+    expect(termExtensionLockFor(diaSiguiente, [EXTENSION]).locked).toBe(false);
+  });
+
   it('El abono a capital sigue bloqueando igual que antes (misma comparación)', () => {
     // Las dos reglas comparten el cálculo: lo que bloquea una, bloquea la otra.
     const pago = { created_at: '2026-11-28T14:00:00.000Z' };

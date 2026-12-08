@@ -73,6 +73,47 @@ export const chargeLabelFor = (
 ): string => `Cargo #${sequences.get(chargeRowKey(inst)) || 1}`;
 
 /**
+ * Numeración de las CUOTAS regulares —1, 2, 3…— por orden de cobro, SIN contar los cargos.
+ *
+ * FALLO REPORTADO (2026-12-08): "los cargos cuentan como número de cuotas, así que en extensión
+ * de plazo cuando sale el número de cuotas está contando los cargos".
+ *
+ * Un cargo es una fila más de `installments` y gasta un `installment_number` de la misma
+ * secuencia (plazo 6 → cargos 7 y 8). Mientras los cargos van al final no se nota, pero en
+ * cuanto se EXTIENDE el plazo las cuotas nuevas se numeran por encima de ellos —9 y 10— y la
+ * tabla enseñaba "1, 2, 3, 4, 5, 6, 9, 10": dos números perdidos, que son los de los cargos.
+ *
+ * El número de la base no se toca —es la llave de las cuotas, de `paid_installments` y del
+ * historial—: lo que cambia es el número que se ENSEÑA, que es la posición de la cuota entre las
+ * cuotas. Es la misma idea que ya se usaba para los cargos ("Cargo #1, #2" por orden de cobro).
+ */
+export const installmentSequenceByRow = (
+  installments: ChargeRowLike[] | null | undefined,
+  isCharge: (inst: ChargeRowLike) => boolean = isChargeInstallment,
+): Map<string, number> => {
+  const cuotas = (installments || [])
+    .filter((inst) => !isCharge(inst))
+    .sort((a, b) => {
+      const da = dateOnly(a?.due_date);
+      const db = dateOnly(b?.due_date);
+      if (da !== db) return da.localeCompare(db);
+      return (Number(a?.installment_number) || 0) - (Number(b?.installment_number) || 0);
+    });
+
+  const map = new Map<string, number>();
+  cuotas.forEach((inst, idx) => {
+    map.set(chargeRowKey(inst), idx + 1);
+  });
+  return map;
+};
+
+/** El número que se enseña de una cuota regular: su posición entre las cuotas. */
+export const installmentNumberFor = (
+  inst: ChargeRowLike | null | undefined,
+  sequences: Map<string, number>,
+): number => sequences.get(chargeRowKey(inst)) || Number(inst?.installment_number) || 0;
+
+/**
  * Los números de cuota que una tabla de amortización debe recorrer: del 1 al plazo, MÁS los que
  * existen de verdad por encima del plazo (los cargos), en orden. Sin esto, el cronograma del
  * Estado de Cuenta se detenía en el plazo y los cargos no salían.

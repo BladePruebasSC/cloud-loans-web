@@ -22,7 +22,7 @@ import { interleaveCapitalPayments, type CapitalPaymentEntry } from '@/utils/cap
 import { allocatePaymentsToPeriods, isChargePayment, splitChargeAndRegularPayments } from '@/utils/chargeAwarePayments';
 import { installmentProgress } from '@/utils/installmentProgress';
 import { computeLoanBalanceBreakdown } from '@/utils/loanBalanceBreakdown';
-import { chargeRowKey, chargeSequenceByRow } from '@/utils/loanChargeRows';
+import { chargeRowKey, chargeSequenceByRow, installmentSequenceByRow } from '@/utils/loanChargeRows';
 import { getInstallmentLabel, getInstallmentsLabel } from '@/utils/frequencyUtils';
 import { describeDueDiscount, discountsByDueDateSplit } from '@/utils/paymentDiscount';
 import { PiggyBank } from 'lucide-react';
@@ -72,7 +72,7 @@ const isChargeInstallment = (inst: {
 };
 
 const formatInstallmentLabel = (
-  installment: Installment & { charge_sequence?: number },
+  installment: Installment & { charge_sequence?: number; cuota_sequence?: number },
   isIndefinite: boolean,
 ) => {
   // Un cargo es un cargo, sea cual sea su razón: "Cargo por Penalización" es solo el nombre de
@@ -81,7 +81,10 @@ const formatInstallmentLabel = (
     return `Cargo #${installment.charge_sequence || 1}`;
   }
   if (isIndefinite) return `#${installment.installment_number}/X`;
-  return `#${installment.installment_number}`;
+  // El número que se enseña es la POSICIÓN entre las cuotas, no el de la base: los cargos gastan
+  // números de la misma secuencia y, tras una extensión, las cuotas nuevas salían numeradas por
+  // encima de ellos ("1, 2, 3, 4, 5, 6, 9, 10") (2026-12-08).
+  return `#${installment.cuota_sequence || installment.installment_number}`;
 };
 
 export const InstallmentsTable: React.FC<InstallmentsTableProps> = ({ 
@@ -676,10 +679,18 @@ export const InstallmentsTable: React.FC<InstallmentsTableProps> = ({
       // "Cargo #1" en todas las filas de cargo (2026-10-14). La numeración es la del util
       // compartido, la misma que usa el Estado de Cuenta.
       const chargeSequences = chargeSequenceByRow(sortedInstallments, isChargeInstallment);
+      // Y las CUOTAS se numeran 1, 2, 3… entre ellas, saltándose los cargos: un cargo gasta un
+      // número de la misma secuencia y, tras una extensión, las cuotas nuevas salían con el
+      // número de la base ("…5, 6, 9, 10") (2026-12-08).
+      const cuotaSequences = installmentSequenceByRow(sortedInstallments, isChargeInstallment);
       for (const inst of sortedInstallments) {
         const seq = chargeSequences.get(chargeRowKey(inst));
         if (seq) {
           (inst as Installment & { charge_sequence?: number }).charge_sequence = seq;
+        }
+        const cuotaSeq = cuotaSequences.get(chargeRowKey(inst));
+        if (cuotaSeq) {
+          (inst as Installment & { cuota_sequence?: number }).cuota_sequence = cuotaSeq;
         }
       }
       

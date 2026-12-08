@@ -28,18 +28,40 @@
 // Domingo, `payment_time_local` cae hasta cuatro horas por detrás del instante real, así que un
 // abono ANTERIOR parecía posterior y el pago recién hecho no había forma de borrarlo.
 //
-// CÓMO SE COMPARA AHORA: primero por DÍA en Santo Domingo, que es lo único que las tres columnas
-// cuentan igual. Solo dentro del MISMO día se miran las horas, y únicamente cuando las dos salen
-// del MISMO reloj (`created_at` en el pago y en el abono). Si no se puede demostrar que el pago
-// es anterior al abono, NO se bloquea: un bloqueo de más deja al usuario sin salida, y el
-// histórico sigue protegido por la otra regla, la de "solo se puede eliminar el último pago".
+// FALLO REPORTADO (2026-12-08): "los pagos que se realizan después de actualización de capital o
+// extensión entonces no permite eliminarlos, recuerda que es solo los que están antes de este, el
+// problema puede ser que los pagos no tienen horas, al no tener hora no sabe cuál fue antes o
+// después".
+//
+// Esa era la causa, y estaba en qué sello de tiempo se usaba. Cuando el pago no traía ni
+// `created_at` ni `payment_time_local`, se caía en `payment_date` —el DÍA DEL COBRO, que escribe
+// el usuario en el formulario—. Y ese día no dice cuándo se registró el pago: un cobro de ayer
+// anotado hoy lleva la fecha de ayer, así que parecía anterior al abono o a la extensión de hoy y
+// quedaba bloqueado sin haberlo estado.
+//
+// CÓMO SE COMPARA AHORA. Solo cuentan los sellos de CUÁNDO SE REGISTRÓ el pago:
+//   · `created_at` —el de la base, el mismo reloj que el del abono y el de la extensión—: se
+//     comparan los dos instantes y punto. Es exacto incluso dentro del mismo día.
+//   · si no hay, `payment_time_local` —el que escribe el navegador, otro reloj—: solo se puede
+//     comparar por DÍA en Santo Domingo, y hace falta que el pago sea de un día ANTERIOR.
+//   · si no hay ninguno de los dos, NO SE BLOQUEA: sin hora no hay forma de saber qué fue antes,
+//     y `payment_date` no sirve para esto.
+//
+// Si no se puede demostrar que el pago es anterior, no se bloquea: un bloqueo de más deja al
+// usuario sin salida, y el histórico sigue protegido por la otra regla, la de "solo se puede
+// eliminar el último pago".
 
 export interface PaymentForCapitalLock {
   /** Instante que pone la base al insertar. Es el que manda. */
   created_at?: string | null;
   /** Instante que escribe el navegador. Respaldo. */
   payment_time_local?: string | null;
-  /** Día del cobro, sin hora. Último respaldo. */
+  /**
+   * Día del COBRO, sin hora, escrito por el usuario.
+   *
+   * NO se usa para decidir si un pago es anterior a un abono o a una extensión: un cobro de
+   * ayer anotado hoy lleva la fecha de ayer y no tiene nada que ver con cuándo se registró.
+   */
   payment_date?: string | null;
 }
 
@@ -81,9 +103,14 @@ export const santoDomingoDay = (value?: string | null): string | null => {
   return dayFormatter.format(new Date(ms));
 };
 
-/** El sello de tiempo del pago que mejor representa CUÁNDO se registró. */
+/**
+ * El sello de tiempo del pago que dice CUÁNDO SE REGISTRÓ, o `null` si no hay ninguno.
+ *
+ * `payment_date` queda fuera a propósito: es el día del cobro que escribe el usuario, no el
+ * momento en que el pago entró al sistema (2026-12-08).
+ */
 export const paymentInstantValue = (p: PaymentForCapitalLock | null | undefined): string | null =>
-  p?.created_at || p?.payment_time_local || p?.payment_date || null;
+  p?.created_at || p?.payment_time_local || null;
 
 const msOf = (value?: string | null): number | null => {
   const ms = Date.parse(String(value ?? ''));
@@ -100,19 +127,29 @@ const diaDelHechoQueBloquea = (
   payment: PaymentForCapitalLock | null | undefined,
   events: CapitalPaymentForLock[] | null | undefined,
 ): string | null => {
-  const paymentDay = santoDomingoDay(paymentInstantValue(payment));
-  if (!paymentDay) return null;
+  // Cuándo se REGISTRÓ el pago. Sin este sello no hay nada que comparar: el día del cobro
+  // (`payment_date`) lo escribe el usuario y no dice cuándo entró el pago al sistema.
+  const registro = paymentInstantValue(payment);
+  if (!registro) return null;
+
+  const registroMs = msOf(payment?.created_at);  // solo el reloj de la BASE es comparable al del hecho
+  const registroDay = santoDomingoDay(registro);
 
   for (const hecho of events || []) {
     const hechoDay = santoDomingoDay(hecho?.created_at);
-    if (!hechoDay) continue;                 // Un hecho sin fecha no bloquea nada.
-    if (paymentDay > hechoDay) continue;     // El pago es de un día POSTERIOR: no le afecta.
-    if (paymentDay < hechoDay) return hechoDay;
+    if (!hechoDay) continue;                     // Un hecho sin fecha no bloquea nada.
 
-    // Mismo día: la hora solo vale si las dos salen del mismo reloj (el de la base).
-    const pagoMs = msOf(payment?.created_at);
     const hechoMs = msOf(hecho?.created_at);
-    if (pagoMs !== null && hechoMs !== null && pagoMs < hechoMs) return hechoDay;
+    if (registroMs !== null && hechoMs !== null) {
+      // Los dos sellos salen del mismo reloj: se comparan al instante, exacto hasta el segundo.
+      if (registroMs < hechoMs) return hechoDay;
+      continue;
+    }
+
+    // Solo tenemos el sello del navegador: otro reloj, así que únicamente se puede comparar por
+    // día, y hace falta que el pago sea de un día ANTERIOR. Dentro del mismo día no se bloquea:
+    // no se puede demostrar cuál fue primero.
+    if (registroDay && registroDay < hechoDay) return hechoDay;
   }
 
   return null;

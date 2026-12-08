@@ -39,7 +39,10 @@ import {
   allocatePaymentsToPeriods, isChargePayment, splitChargeAndRegularPayments,
 } from '@/utils/chargeAwarePayments';
 import { computeLoanBalanceBreakdown } from '@/utils/loanBalanceBreakdown';
-import { chargeLabelFor, chargeSequenceByRow, installmentNumbersWithCharges } from '@/utils/loanChargeRows';
+import {
+  chargeLabelFor, chargeSequenceByRow, installmentNumberFor, installmentNumbersWithCharges,
+  installmentSequenceByRow,
+} from '@/utils/loanChargeRows';
 import { installmentProgress, installmentSplitProgress } from '@/utils/installmentProgress';
 import { PiggyBank } from 'lucide-react';
 
@@ -1704,12 +1707,17 @@ export const AccountStatement: React.FC<AccountStatementProps> = ({
 
     // Numeración de los cargos (Cargo #1, #2, #3…) por orden de cobro, la misma que usa
     // "Ver cuotas", para que el cargo del día 15 sea el #1 en las dos pantallas.
-    const chargeSequences = chargeSequenceByRow(installmentsData as any[], (inst: any) => {
+    const esCargoEnLaTabla = (inst: any) => {
       const interest = Math.abs(Number(inst?.interest_amount || 0));
       const principalAmt = Number(inst?.principal_amount || 0);
       const total = Number(inst?.amount || inst?.total_amount || 0);
       return interest < 0.01 && principalAmt > 0 && Math.abs(principalAmt - total) < 0.01;
-    });
+    };
+    const chargeSequences = chargeSequenceByRow(installmentsData as any[], esCargoEnLaTabla);
+    // Y las CUOTAS se numeran entre ellas, saltándose los cargos: un cargo gasta un número de la
+    // misma secuencia y, tras una extensión, las cuotas nuevas salían con el número de la base
+    // ("…5, 6, 9, 10"), que es contar los cargos como cuotas (2026-12-08).
+    const cuotaSequences = installmentSequenceByRow(installmentsData as any[], esCargoEnLaTabla);
 
     // Obtener todos los pagos del préstamo para calcular saldos pendientes
     const { data: payments, error } = await supabase
@@ -2548,7 +2556,9 @@ export const AccountStatement: React.FC<AccountStatementProps> = ({
         // en "Ver cuotas". `rowKey` evita que dos filas compartan clave en React.
         installment: isCharge
           ? chargeLabelFor(realInstallment, chargeSequences)
-          : (isIndefinite ? `${i}/X` : i),
+          : (isIndefinite
+              ? `${i}/X`
+              : (realInstallment ? installmentNumberFor(realInstallment, cuotaSequences) : i)),
         rowKey: isCharge
           ? String(realInstallment?.id || `charge-${loanData.id}-${i}`)
           : `cuota-${i}`,

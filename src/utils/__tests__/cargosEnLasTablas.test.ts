@@ -21,7 +21,8 @@
 import { describe, it, expect } from 'vitest';
 
 import {
-  chargeLabelFor, chargeRowKey, chargeSequenceByRow, installmentNumbersWithCharges,
+  chargeLabelFor, chargeRowKey, chargeSequenceByRow, installmentNumberFor,
+  installmentNumbersWithCharges, installmentSequenceByRow,
 } from '../loanChargeRows';
 import { computeLoanBalanceBreakdown } from '../loanBalanceBreakdown';
 
@@ -147,6 +148,60 @@ describe('numeración de los cargos (Cargo #1, #2, #3)', () => {
     expect(seq.size).toBe(3);
     expect(chargeLabelFor(sinId[0], seq)).toBe('Cargo #1');
     expect(chargeLabelFor(sinId[2], seq)).toBe('Cargo #3');
+  });
+});
+
+describe('las CUOTAS se numeran entre ellas, sin contar los cargos', () => {
+  // FALLO REPORTADO (2026-12-08): "los cargos cuentan como número de cuotas, así que en extensión
+  // de plazo cuando sale el número de cuotas está contando los cargos".
+  //
+  // Los tres cargos de este préstamo gastan los números 11, 12 y 13. Al extender el plazo, las
+  // cuotas nuevas se numeran 14 y 15 en la base —no pueden repetir un número— y la tabla las
+  // enseñaba así: "…9, 10, 14, 15". Son la cuota 11 y la 12.
+  const CUOTAS_NUEVAS = [
+    { id: 'cuota-11', installment_number: 14, due_date: '2027-09-14', principal_amount: 2500, interest_amount: 200, total_amount: 2700, is_paid: false },
+    { id: 'cuota-12', installment_number: 15, due_date: '2027-10-14', principal_amount: 2500, interest_amount: 200, total_amount: 2700, is_paid: false },
+  ];
+  const TODAS = [...CUOTAS, CARGO_CIERRE, CARGO_1000, CARGO_600, ...CUOTAS_NUEVAS];
+
+  it('EL CASO REPORTADO: tras una extensión, las cuotas nuevas son la 11 y la 12', () => {
+    const seq = installmentSequenceByRow(TODAS);
+
+    expect(installmentNumberFor(CUOTAS_NUEVAS[0], seq)).toBe(11); // la base dice 14
+    expect(installmentNumberFor(CUOTAS_NUEVAS[1], seq)).toBe(12); // la base dice 15
+  });
+
+  it('Los cargos no reciben número de cuota', () => {
+    const seq = installmentSequenceByRow(TODAS);
+
+    expect(seq.has(chargeRowKey(CARGO_1000))).toBe(false);
+    expect(seq.has(chargeRowKey(CARGO_600))).toBe(false);
+    expect(seq.has(chargeRowKey(CARGO_CIERRE))).toBe(false);
+    expect(seq.size).toBe(12); // 10 cuotas + las 2 nuevas
+  });
+
+  it('Sin cargos de por medio, el número es el de siempre', () => {
+    const seq = installmentSequenceByRow(CUOTAS);
+    for (const cuota of CUOTAS) {
+      expect(installmentNumberFor(cuota, seq)).toBe(cuota.installment_number);
+    }
+  });
+
+  it('Manda el ORDEN DE COBRO, no el número con que se guardó', () => {
+    // Una cuota insertada después pero con fecha anterior se cobra primero: es la #1.
+    const fueraDeOrden = [
+      { id: 'tarde', installment_number: 2, due_date: '2026-12-14', principal_amount: 2500, interest_amount: 200, total_amount: 2700, is_paid: false },
+      { id: 'temprano', installment_number: 9, due_date: '2026-11-14', principal_amount: 2500, interest_amount: 200, total_amount: 2700, is_paid: false },
+    ];
+    const seq = installmentSequenceByRow(fueraDeOrden);
+
+    expect(installmentNumberFor(fueraDeOrden[1], seq)).toBe(1);
+    expect(installmentNumberFor(fueraDeOrden[0], seq)).toBe(2);
+  });
+
+  it('Una fila que no está en la lista se queda con su número de la base', () => {
+    const seq = installmentSequenceByRow(CUOTAS);
+    expect(installmentNumberFor(CUOTAS_NUEVAS[0], seq)).toBe(14);
   });
 });
 

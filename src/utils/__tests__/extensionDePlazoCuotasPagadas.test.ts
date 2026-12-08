@@ -110,6 +110,21 @@ describe('extensión de plazo con cuotas cobradas', () => {
     expect(s.updatedRows.map(r => r.installmentNumber)).toEqual([5, 6]);
   });
 
+  it('Los cargos no cuentan como número de cuota (2026-12-08)', () => {
+    // FALLO REPORTADO: "los cargos cuentan como número de cuotas, así que en extensión de plazo
+    // cuando sale el número de cuotas está contando los cargos". Los dos cargos de este préstamo
+    // ocupan los números 7 y 8 en la base, así que las cuotas nuevas se guardan como la 9 y la
+    // 10 —no pueden repetir número— y la tabla las enseñaba así. Son la 7 y la 8.
+    const s = extender(2, cuotasDelPrestamo(1), PAGOS);
+
+    expect(s.newRows.map(r => r.installmentNumber)).toEqual([9, 10]);  // en la base
+    expect(s.newRows.map(r => r.cuotaNumber)).toEqual([7, 8]);         // lo que se enseña
+
+    // Y las que ya existían siguen siendo la 5 y la 6 en las dos numeraciones.
+    expect(s.updatedRows.map(r => r.cuotaNumber)).toEqual([5, 6]);
+    expect(s.rows.map(r => r.cuotaNumber)).toEqual([5, 6, 7, 8]);      // sin saltos
+  });
+
   it('Un abono a una cuota que sigue pendiente SÍ se avisa (y es el único que se elimina)', () => {
     const conAbono = [
       ...PAGOS,

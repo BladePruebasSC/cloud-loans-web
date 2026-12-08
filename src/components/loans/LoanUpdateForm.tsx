@@ -6645,7 +6645,9 @@ export const LoanUpdateForm: React.FC<LoanUpdateFormProps> = ({
                       {extensionPreview.rows.map((row) => (
                         <tr key={`${row.installmentNumber}-${row.dueDate}`} className={row.isNew ? 'bg-green-50' : ''}>
                           <td className="px-3 py-2">
-                            {row.installmentNumber}
+                            {/* La posición entre las CUOTAS: los cargos gastan números de la
+                                misma secuencia en la base y aquí salían contados (2026-12-08). */}
+                            {row.cuotaNumber || row.installmentNumber}
                             {row.isNew && <span className="ml-1 text-[10px] font-semibold text-green-700">NUEVA</span>}
                           </td>
                           <td className="px-3 py-2 whitespace-nowrap">{formatDateStringForSantoDomingo(row.dueDate)}</td>

@@ -50,7 +50,18 @@ export interface InstallmentInput {
 export interface ScheduleRow {
   /** Presente solo en cuotas que ya existen en la BD (hay que ACTUALIZARLAS) */
   id?: string;
+  /** El número de la BASE. Los cargos gastan números de esta misma secuencia. */
   installmentNumber: number;
+  /**
+   * El número que se ENSEÑA: la posición entre las CUOTAS, sin contar los cargos.
+   *
+   * FALLO REPORTADO (2026-12-08): "los cargos cuentan como número de cuotas, así que en extensión
+   * de plazo cuando sale el número de cuotas está contando los cargos". Con dos cargos en un
+   * préstamo de 6 cuotas, las cuotas nuevas se numeran 9 y 10 en la base (7 y 8 son los cargos) y
+   * la tabla enseñaba "…5, 6, 9, 10". El número de la base no se toca —es la llave de las cuotas
+   * y del historial—: lo que se enseña es este.
+   */
+  cuotaNumber: number;
   dueDate: string;
   principal: number;
   interest: number;
@@ -140,7 +151,13 @@ export const isNoOpExtension = (additionalCount: unknown): boolean =>
 export const isChargeInstallment = (inst: InstallmentInput): boolean => {
   const interest = Math.abs(Number(inst.interest_amount || 0));
   const principal = Number(inst.principal_amount || 0);
-  const total = Number(inst.total_amount ?? inst.amount ?? 0);
+  // Una fila que no trae su monto vale lo que suma su desglose, igual que en "Ver cuotas"
+  // (`loanPaidTotals.installmentTotal`). Con `?? 0` un cargo guardado sin `total_amount` ni
+  // `amount` no se reconocía aquí y se repartía como si fuera una cuota más (2026-12-08).
+  const guardado = Number(inst.total_amount ?? inst.amount);
+  const total = Number.isFinite(guardado) && Math.abs(guardado) > 0.005
+    ? guardado
+    : principal + Number(inst.interest_amount || 0);
   return interest < 0.01 && principal > 0.01 && Math.abs(principal - total) < 0.01;
 };
 
@@ -395,6 +412,7 @@ export const computeExtendedSchedule = (input: RescheduleInput): ExtendedSchedul
           const already = alreadyPaidAt(i);
           rows.push({
             installmentNumber: 0,
+            cuotaNumber: 0,
             dueDate: dates[i],
             principal: source.principal,
             interest: source.interest,
@@ -425,12 +443,23 @@ export const computeExtendedSchedule = (input: RescheduleInput): ExtendedSchedul
     (max, i) => Math.max(max, Number(i.installment_number) || 0), 0
   );
   let nextNumber = maxUsedNumber;
+
+  // El número que se ENSEÑA es otro: la posición entre las CUOTAS, saltándose los cargos. Así la
+  // cuota nueva de un préstamo de 6 cuotas con 2 cargos sale como la 7, no como la 9 (2026-12-08).
+  const ordenDeCuota = new Map<string, number>();
+  [...regular]
+    .sort((a, b) => dateOnly(a.due_date).localeCompare(dateOnly(b.due_date))
+      || (Number(a.installment_number) || 0) - (Number(b.installment_number) || 0))
+    .forEach((inst, idx) => ordenDeCuota.set(keyOf(inst), idx + 1));
+
   rows.forEach((r, i) => {
     if (i < pending.length) {
       r.installmentNumber = pending[i].installment_number;
       r.id = pending[i].id;
+      r.cuotaNumber = ordenDeCuota.get(keyOf(pending[i])) || r.installmentNumber;
     } else {
       r.installmentNumber = ++nextNumber;
+      r.cuotaNumber = regular.length + (i - pending.length) + 1;
     }
   });
 
