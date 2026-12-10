@@ -71,6 +71,7 @@ import {
 import {
   allocatePaymentsToPeriods, splitChargeAndRegularPayments, type RegularPaidEntry,
 } from '@/utils/chargeAwarePayments';
+import { settleLoanIfFullyPaid } from '@/utils/loanSettlement';
 import { getFirstDueDateIso } from '@/utils/frequencyUtils';
 import { Search, User } from 'lucide-react';
 import { formatCurrency, formatCurrencyNumber } from '@/lib/utils';
@@ -3136,6 +3137,31 @@ export const PaymentForm = ({ onBack, preselectedLoan, onPaymentSuccess }: {
       });
       
       toast.success(successMessage);
+
+      /**
+       * SI ESTE COBRO TERMINÓ DE PAGAR EL PRÉSTAMO, QUEDA COMPLETADO.
+       *
+       * FALLO REPORTADO (2026-12-10): un préstamo con todas sus cuotas cobradas seguía en
+       * "Activo". El pago normal —por donde entra casi todo el dinero— nunca marcaba el préstamo
+       * como saldado: solo lo hacía el cobro avanzado. La regla y sus límites (no cierra
+       * indefinidos ni préstamos con mora pendiente) están en `loanSettlement`.
+       */
+      try {
+        const moraPendiente = Math.max(
+          0,
+          roundToTwoDecimals(
+            (Number(lateFeeBreakdown?.totalLateFee) || 0) - (Number(data.late_fee_amount) || 0),
+          ),
+        );
+        const quedoSaldado = await settleLoanIfFullyPaid(
+          supabase as any,
+          { ...(selectedLoan as any), id: data.loan_id },
+          moraPendiente,
+        );
+        if (quedoSaldado) toast.success('El préstamo quedó completado: no queda nada por cobrar.');
+      } catch (e) {
+        console.error('No se pudo comprobar si el préstamo quedó saldado:', e);
+      }
 
       // ✅ Notificar al módulo/listados que recalculen balances y "Próximo Pago"
       try {

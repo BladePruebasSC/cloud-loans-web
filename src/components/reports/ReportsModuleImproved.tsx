@@ -12,6 +12,7 @@ import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/hooks/useAuth';
 import { toast } from 'sonner';
 import { sellingPriceWithItbis, stockValueWithItbis } from '@/utils/itbis';
+import { describeSalePaymentMethod, saleMethodLabel } from '@/utils/salePaymentMethod';
 import { 
   BarChart3, 
   Download, 
@@ -568,17 +569,10 @@ export const ReportsModule = () => {
     }
   };
 
-  // Función auxiliar para traducir métodos de pago
-  const translatePaymentMethod = (method: string | null | undefined): string => {
-    const translations: { [key: string]: string } = {
-      'cash': 'Efectivo',
-      'card': 'Tarjeta',
-      'transfer': 'Transferencia',
-      'check': 'Cheque',
-      'financing': 'Financiamiento'
-    };
-    return translations[method || 'cash'] || method || 'Efectivo';
-  };
+  // La forma de pago en castellano, del listado compartido: aquí faltaban 'mixed' (pagada con
+  // varias formas) y 'credit', así que una venta mixta se leía con su nombre en inglés.
+  const translatePaymentMethod = (method: string | null | undefined): string =>
+    saleMethodLabel(method || 'cash');
 
   // Función auxiliar para calcular el total con ITBIS de una venta
   const calculateSaleTotalWithTax = (sale: any): number => {
@@ -1012,17 +1006,8 @@ export const ReportsModule = () => {
       
       const totalWithTax = subtotal + totalTax;
       
-      // Traducir método de pago
-      const translatePaymentMethod = (method: string) => {
-        const methods: { [key: string]: string } = {
-          'cash': 'Efectivo',
-          'card': 'Tarjeta',
-          'transfer': 'Transferencia',
-          'check': 'Cheque',
-          'financing': 'Financiamiento'
-        };
-        return methods[method] || method;
-      };
+      // Traducir método de pago (listado compartido: incluye 'mixed' y 'credit')
+      const translatePaymentMethod = (method: string) => saleMethodLabel(method);
       
       // Crear documento PDF
       const doc = new jsPDF('p', 'mm', 'a4');
@@ -1102,7 +1087,7 @@ export const ReportsModule = () => {
       doc.setFont('helvetica', 'bold');
       doc.text('Método de pago:', margin, yPos);
       doc.setFont('helvetica', 'normal');
-      doc.text(translatePaymentMethod(sale.payment_method || 'cash'), margin + 40, yPos);
+      doc.text(describeSalePaymentMethod(sale), margin + 40, yPos);
       yPos += 10;
 
       // Agregar tabla con autoTable
@@ -1768,7 +1753,7 @@ export const ReportsModule = () => {
                           <div key={s.id} className="border rounded p-3 flex items-start justify-between">
                             <div className="text-sm flex-1">
                               <div className="font-medium">{s.clients?.full_name || s.customer_name || 'Cliente General'}</div>
-                              <div className="text-gray-600">{new Date(s.sale_date || s.created_at).toLocaleDateString('es-DO')} {new Date(s.sale_date || s.created_at).toLocaleTimeString('es-DO', { hour: '2-digit', minute: '2-digit' })} · {translatePaymentMethod(s.payment_method)}</div>
+                              <div className="text-gray-600">{new Date(s.sale_date || s.created_at).toLocaleDateString('es-DO')} {new Date(s.sale_date || s.created_at).toLocaleTimeString('es-DO', { hour: '2-digit', minute: '2-digit' })} · {describeSalePaymentMethod(s, false)}</div>
                               <div className="text-gray-500 text-xs mt-1">Venta #{s.id.substring(0, 8)}</div>
                             </div>
                             <div className="text-right text-sm mr-4">

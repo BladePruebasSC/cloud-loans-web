@@ -37,7 +37,8 @@ import { PaymentForm } from './PaymentForm';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '@/hooks/useAuth';
 import { formatDateStringForSantoDomingo, getCurrentDateInSantoDomingo } from '@/utils/dateUtils';
-import { getLoanBalanceBreakdown } from '@/utils/loanBalanceBreakdown';
+import { computeLoanBalanceBreakdown, getLoanBalanceBreakdown } from '@/utils/loanBalanceBreakdown';
+import { settleLoanIfFullyPaid } from '@/utils/loanSettlement';
 import { resolveIndefiniteCapital, capitalPaymentDateIso } from '@/utils/indefiniteInterest';
 import { LoanCollectionCard } from '@/components/legal/LoanCollectionCard';
 import { getLateFeeBreakdownFromInstallments } from '@/utils/installmentLateFeeCalculator';
@@ -203,6 +204,34 @@ export const LoanDetailsView: React.FC<LoanDetailsViewProps> = ({
       })
       .catch(() => { setBreakdownLateFee(null); setBreakdownItems([]); setFullBreakdown([]); });
   }, [loan?.id, loan?.late_fee_enabled, loan?.status, overrideNextPaymentDate, nextPaymentDate]);
+
+  /**
+   * UN PRÉSTAMO CON TODO COBRADO QUEDA COMPLETADO.
+   *
+   * FALLO REPORTADO (2026-12-10): "este préstamo fue saldado... no se marcó como completado o
+   * saldado". Hasta ahora solo el cobro avanzado cerraba un préstamo; el pago normal no, así que
+   * los préstamos terminados se quedaban en "Activo" para siempre.
+   *
+   * Se comprueba también al abrir los detalles —no solo al cobrar— porque los que ya estaban
+   * saldados no van a recibir ningún cobro nuevo que los cierre. La regla y sus límites (no
+   * reabre, no cierra indefinidos, no cierra con mora pendiente) están en `loanSettlement`.
+   */
+  useEffect(() => {
+    if (!isOpen || !loan?.id) return;
+    // Con mora habilitada se espera a tener la mora AL DÍA (`breakdownLateFee`): cerrar el
+    // préstamo la pone en 0, y `current_late_fee` es una columna cacheada que puede decir 0
+    // cuando el cliente sí debe mora.
+    if (loan.late_fee_enabled && breakdownLateFee === null) return;
+    const moraPendiente = loan.late_fee_enabled ? (breakdownLateFee || 0) : 0;
+    let cancelado = false;
+    settleLoanIfFullyPaid(supabase as any, loan as any, moraPendiente).then(marcado => {
+      if (!marcado || cancelado) return;
+      setLoan(prev => (prev ? { ...prev, status: 'paid' } : prev));
+      toast.success('El préstamo quedó completado: el dinero cobrado cubre todo.');
+      onRefresh?.();
+    });
+    return () => { cancelado = true; };
+  }, [isOpen, loan?.id, loan?.status, loan?.late_fee_enabled, breakdownLateFee, payments.length]);
 
   // Obtener/actualizar abonos a capital (debe refrescarse tras cada abono)
   const fetchCapitalPayments = async () => {
@@ -1098,16 +1127,21 @@ export const LoanDetailsView: React.FC<LoanDetailsViewProps> = ({
   const paidChargesAmount = paidTotals.chargesPaid;
   const unpaidChargesAmount = totalChargesAmount - paidChargesAmount;
 
-  /** Lo que cada fecha se llevó en CARGOS (para no atribuirlo también a la cuota de ese día). */
-  const paidToChargesByDueDate = paidTotals.chargePaidByDue;
+  /**
+   * EL BALANCE DEL PRÉSTAMO, de la misma cuenta que la tarjeta del listado y el formulario de
+   * pago (`computeLoanBalanceBreakdown`), que reparte el dinero en cascada entre las cuotas.
+   *
+   * FALLO REPORTADO (2026-12-10): un préstamo saldado seguía diciendo aquí "Balance restante
+   * RD$10,496.60" —todo interés— mientras la tarjeta y la tabla de amortización decían 0.
+   * Esta pantalla llevaba su propia cuenta y, cuando el interés pendiente le salía 0, lo
+   * SUSTITUÍA por una estimación (`monto × tasa × plazo − Σ interest_amount`): como la mayoría
+   * de los pagos se guardan sin desglose, esa resta inventaba un interés que nadie debía.
+   */
+  const saldoDelPrestamo = computeLoanBalanceBreakdown(
+    loan as any,
+    { payments, installments, capitalPayments },
+  );
 
-  /** Lo pagado en una fecha que corresponde a la CUOTA REGULAR, ya sin lo de los cargos. */
-  const paidForRegularOn = (due: string | null | undefined, totalPaidForDue: number): number => {
-    if (!due) return 0;
-    const toCharges = paidToChargesByDueDate.get(due) || 0;
-    return Math.round(Math.max(0, totalPaidForDue - toCharges) * 100) / 100;
-  };
-  
   // Calcular pagos y abonos
   const totalPaidFromPayments = payments.reduce((sum, p) => sum + (p.principal_amount || 0), 0);
   // INTERÉS COBRADO: en un indefinido es todo el dinero de cuotas (incluidos los pagos guardados
@@ -1140,40 +1174,12 @@ export const LoanDetailsView: React.FC<LoanDetailsViewProps> = ({
     // rebajado para no restar el abono dos veces.)
     capitalPendingFromRegular = resolveIndefiniteCapital(loan.amount, capitalPayments).currentCapital;
   } else {
-    // ✅ CORRECCIÓN: NO depender del split (principal_amount/interest_amount) guardado en pagos,
-    // porque tras un abono a capital los splits pueden quedar “viejos” para la nueva tabla.
-    // Para cuotas regulares: usamos el MONTO pagado por `due_date` y distribuimos:
-    // interés primero (hasta interest_amount de la cuota), resto a capital.
-    const round2 = (n: number) => Math.round((Number(n || 0) * 100)) / 100;
-
-    const isChargeInst = (inst: any) =>
-      Math.abs(Number(inst?.interest_amount || 0)) < 0.01 &&
-      Math.abs((Number(inst?.principal_amount || 0)) - (Number(inst?.total_amount || 0))) < 0.01;
-
-    const paidAmountByDue = new Map<string, number>();
-    for (const p of payments || []) {
-      const due = (p as any)?.due_date ? String((p as any).due_date).split('T')[0] : null;
-      if (!due) continue;
-      paidAmountByDue.set(due, round2((paidAmountByDue.get(due) || 0) + (Number((p as any).amount) || 0)));
-    }
-
-    const capitalPaidRegular = installments
-      .filter(inst => !isChargeInst(inst))
-      .reduce((sum, inst) => {
-        const due = inst.due_date ? String(inst.due_date).split('T')[0] : null;
-        if (!due) return sum;
-        // Sin descontar lo que se llevaron los cargos de esa fecha, cobrar un cargo saldaba
-        // también la cuota del mismo día.
-        const totalPaid = paidForRegularOn(due, paidAmountByDue.get(due) || 0);
-        const expectedInterest = round2(Number(inst.interest_amount || 0));
-        const expectedPrincipal = round2(Number(inst.principal_amount || 0));
-        const principalPaid = Math.min(expectedPrincipal, Math.max(0, round2(totalPaid - expectedInterest)));
-        return sum + principalPaid;
-      }, 0);
-
-    capitalPendingFromRegular = round2(
-      Math.max(0, round2((loan.amount || 0) - capitalPaidRegular - (totalCapitalPayments || 0)))
-    );
+    // El capital pendiente sale del cálculo compartido: lo prestado menos el capital que el
+    // dinero fue cubriendo cuota por cuota (interés primero) menos los abonos a capital. Esta
+    // pantalla tenía su propia copia, que medía cada cuota solo con los pagos registrados con SU
+    // fecha de vencimiento, así que un pago adelantado —o uno anterior a una extensión de
+    // plazo— no le saldaba ninguna.
+    capitalPendingFromRegular = Math.round(Number(saldoDelPrestamo.capitalPending || 0) * 100) / 100;
   }
   
   // Calcular interés pendiente primero (necesario para calcular capital pendiente desde balance)
@@ -1184,45 +1190,16 @@ export const LoanDetailsView: React.FC<LoanDetailsViewProps> = ({
   if (loan.amortization_type === 'indefinite') {
     interestPending = Math.round(pendingInterestForIndefinite * 100) / 100;
   } else {
-    // Calcular interés pendiente basado en cuotas no pagadas (solo cuotas regulares, no cargos)
-    // CORRECCIÓN CRÍTICA: Considerar pagos parciales - restar lo que ya se pagó de interés de cada cuota
-    // IMPORTANTE: Redondear cada valor individual antes de sumar
-    const interestPendingFromInstallments = installments
-      .filter(inst => {
-        // Excluir cargos y cuotas pagadas completamente
-        const isCharge = Math.abs(inst.interest_amount || 0) < 0.01 && 
-                        Math.abs((inst.principal_amount || 0) - (inst.total_amount || 0)) < 0.01;
-        return !inst.is_paid && !isCharge;
-      })
-      .reduce((sum, inst) => {
-        const round2 = (n: number) => Math.round((Number(n || 0) * 100)) / 100;
-        const originalInterest = round2(inst.interest_amount || 0);
-        
-        // Calcular cuánto interés se ha pagado de esta cuota específica
-        const installmentDueDate = inst.due_date?.split('T')[0];
-        let interestPaidForThisInstallment = 0;
-        
-        if (installmentDueDate) {
-          // Usar MONTO pagado por due_date y aplicar interés primero, descontando antes lo
-          // que se llevaron los cargos de esa misma fecha.
-          const totalPaidForThisInstallment = payments
-            .filter(p => (p.due_date?.split('T')[0] === installmentDueDate))
-            .reduce((s, p) => s + (Number(p.amount) || 0), 0);
-          const paraLaCuota = paidForRegularOn(installmentDueDate, totalPaidForThisInstallment);
-          interestPaidForThisInstallment = Math.min(originalInterest, round2(paraLaCuota));
-        }
-        
-        // Interés pendiente de esta cuota = interés original - interés ya pagado
-        const remainingInterest = Math.max(0, round2(originalInterest - interestPaidForThisInstallment));
-        
-        return sum + remainingInterest; // No redondear aquí
-      }, 0);
-    
-    // Usar el cálculo de cuotas si está disponible, sino usar el cálculo estimado
-    // IMPORTANTE: Redondear a 2 decimales solo al final
-    interestPending = interestPendingFromInstallments > 0 
-      ? Math.round(interestPendingFromInstallments * 100) / 100
-      : Math.round(((loan.amount * loan.interest_rate / 100 * loan.term_months) - totalInterestPaid) * 100) / 100;
+    // INTERÉS PENDIENTE: lo que queda sin cubrir del interés de cada cuota, con el dinero
+    // repartido en cascada (cálculo compartido).
+    //
+    // AQUÍ ESTABA EL FALLO DEL PRÉSTAMO SALDADO. La cuenta de esta pantalla (a) solo contaba las
+    // cuotas con `is_paid = false`, (b) medía cada una con los pagos de SU fecha y, lo peor,
+    // (c) si el resultado era 0 lo descartaba y mostraba una ESTIMACIÓN:
+    // `monto × tasa × plazo − Σ interest_amount`. Un préstamo con todo cobrado caía justo en ese
+    // "si es 0": enseñaba como pendiente todo el interés que los pagos no traían desglosado
+    // (RD$10,496.60 de 14,850, con 4,353.40 desglosados).
+    interestPending = Math.round(Number(saldoDelPrestamo.interestPending || 0) * 100) / 100;
   }
   
   // Calcular balance restante
@@ -1236,16 +1213,9 @@ export const LoanDetailsView: React.FC<LoanDetailsViewProps> = ({
     const calculatedBalance = Math.round((calculatedCapitalPending + pendingInterestForIndefinite) * 100) / 100;
     remainingBalance = round2(calculatedBalance + unpaidChargesRounded); // balance CON cargos
   } else {
-    const calculatedCapitalPending = Math.round((capitalPendingFromRegular) * 100) / 100;
-    const calculatedBalance = Math.round((calculatedCapitalPending + interestPending) * 100) / 100;
-    
-    // CORRECCIÓN: Preferir el cálculo cuando el valor de BD difiere de forma material (ej. RD$2.00 por redondeos).
-    if (loan.remaining_balance !== null && loan.remaining_balance !== undefined) {
-      // Nota: remaining_balance en BD puede incluir cargos, por eso aquí preferimos el cálculo.
-      remainingBalance = round2(calculatedBalance + unpaidChargesRounded);
-    } else {
-      remainingBalance = round2(calculatedBalance + unpaidChargesRounded);
-    }
+    // Capital + interés pendientes CON los cargos pendientes: tal cual lo da el cálculo
+    // compartido, que es el que enseña la tarjeta del listado y con el que se salda el préstamo.
+    remainingBalance = round2(Number(saldoDelPrestamo.totalBalance || 0));
   }
   
   // ✅ Capital pendiente = SOLO principal del préstamo (sin cargos)

@@ -39,6 +39,8 @@ import {
   buildIndefiniteInterestResolver, regularPaidForResolver, type CapitalPaymentLike,
 } from '@/utils/indefiniteInterest';
 import { getFirstDueDateIso } from '@/utils/frequencyUtils';
+import { shouldSettleLoan } from '@/utils/loanSettlement';
+import { getLoanBalanceBreakdown } from '@/utils/loanBalanceBreakdown';
 
 interface Props {
   loanId: string;
@@ -76,6 +78,8 @@ export const AdvancedPaymentPanel = ({ loanId, clientName, onRegistered, onCance
   const [loadError, setLoadError] = useState<string | null>(null);
   /** Un indefinido nunca queda saldado por cobrar cuotas: siempre hay un período devengándose. */
   const [isIndefiniteLoan, setIsIndefiniteLoan] = useState(false);
+  /** La fila del préstamo tal cual, para decidir si este cobro lo deja saldado. */
+  const [loanRowForSettlement, setLoanRowForSettlement] = useState<Record<string, unknown> | null>(null);
   // La selección es UN SOLO NÚMERO: cuántas de las cuotas más antiguas entran en el pago.
   //
   // Antes eran tres listas (marcadas a mano, arrastradas por el monto y desmarcadas), y con
@@ -128,7 +132,9 @@ export const AdvancedPaymentPanel = ({ loanId, clientName, onRegistered, onCance
           .from('loans')
           // `start_date`, `payment_frequency` y `amortization_type` hacen falta para reconstruir
           // los períodos de un préstamo INDEFINIDO: solo el primero existe en `installments`.
-          .select('amount, interest_rate, start_date, payment_frequency, amortization_type, monthly_payment, client:client_id(full_name, dni, phone)')
+          // `status`, `late_fee_enabled` y `current_late_fee`, para saber si el cobro deja el
+          // préstamo saldado (ver `loanSettlement`).
+          .select('amount, interest_rate, start_date, payment_frequency, amortization_type, monthly_payment, status, late_fee_enabled, current_late_fee, term_months, client:client_id(full_name, dni, phone)')
           .eq('id', loanId)
           .maybeSingle(),
         companyId
@@ -148,6 +154,8 @@ export const AdvancedPaymentPanel = ({ loanId, clientName, onRegistered, onCance
       // fallo aquí se registra pero no bloquea el cobro.
       if (cErr) console.error('Error leyendo abonos a capital para el pago avanzado:', cErr);
       const abonos = (capitalRows || []) as CapitalPaymentLike[];
+
+      setLoanRowForSettlement((loanRow as Record<string, unknown>) || null);
 
       if (loanRow) {
         // `client:client_id(...)` devuelve un objeto, pero según la relación puede llegar
@@ -377,20 +385,31 @@ export const AdvancedPaymentPanel = ({ loanId, clientName, onRegistered, onCance
 
       // Dar tiempo a los triggers antes de leer el estado final del préstamo.
       await new Promise(r => setTimeout(r, 400));
-      const { data: loanAfter } = await supabase
-        .from('loans')
-        .select('remaining_balance')
-        .eq('id', loanId)
-        .single();
 
-      // Se marca saldado SOLO si este cobro cubrió todo lo que quedaba pendiente. Antes bastaba
-      // con que `remaining_balance` llegara a 0, y esa columna la calcula la base con su propia
-      // fórmula: en un préstamo a plazo fijo con abono a capital restaba el abono dos veces, el
-      // saldo llegaba a 0 con cuotas por cobrar y el préstamo quedaba "pagado" —con lo que,
-      // entre otras cosas, ya no dejaba eliminar sus pagos—. Un indefinido nunca se salda así.
-      const cubrioTodo = allocation.applied + 0.005 >= totalPending;
-      if (!isIndefiniteLoan && cubrioTodo && loanAfter && Number(loanAfter.remaining_balance || 0) <= 0.01) {
-        await supabase.from('loans').update({ status: 'paid' }).eq('id', loanId);
+      // EL BALANCE QUE QUEDA, y si el préstamo quedó saldado.
+      //
+      // Las dos cosas salen de la misma cuenta que enseñan las pantallas
+      // (`computeLoanBalanceBreakdown`: el dinero reparte en cascada entre las cuotas). Antes se
+      // miraba `loans.remaining_balance` —la columna que calcula la base con su propia fórmula:
+      // en un préstamo a plazo fijo con abono a capital restaba el abono dos veces, el saldo
+      // llegaba a 0 con cuotas por cobrar y el préstamo quedaba "pagado"— y además se exigía que
+      // ESTE cobro cubriera todo lo pendiente, así que un préstamo terminado en dos cobros no se
+      // cerraba nunca. Un indefinido sigue sin saldarse solo.
+      const prestamoParaSaldar = { ...(loanRowForSettlement as any), id: loanId };
+      const saldoFinal = await getLoanBalanceBreakdown(supabase as any, prestamoParaSaldar);
+      const balanceAfter = saldoFinal.fromFallback ? null : round2(saldoFinal.totalBalance);
+
+      const quedoSaldado = !isIndefiniteLoan && !saldoFinal.fromFallback && shouldSettleLoan({
+        loan: prestamoParaSaldar,
+        breakdown: saldoFinal,
+        // Este panel no cobra mora; si la columna dice que queda alguna, el préstamo no se
+        // cierra aquí (se cerrará desde Detalles, que sí calcula la mora al día).
+        pendingLateFee: Number(prestamoParaSaldar?.current_late_fee) || 0,
+      });
+      if (quedoSaldado) {
+        const { error: cierreError } = await supabase
+          .from('loans').update({ status: 'paid' }).eq('id', loanId);
+        if (cierreError) console.error('No se pudo marcar el préstamo como completado:', cierreError);
       }
 
       const settled = allocation.allocations.filter(a => a.settles).length;
@@ -434,7 +453,7 @@ export const AdvancedPaymentPanel = ({ loanId, clientName, onRegistered, onCance
         discountAmount: discount.amount,
         discountPercentage: discount.percentage,
         discountReason: discountReason.trim() || null,
-        balanceAfter: loanAfter ? Number(loanAfter.remaining_balance ?? 0) : null,
+        balanceAfter,
         stillPending: allocation.shortfall,
       };
 

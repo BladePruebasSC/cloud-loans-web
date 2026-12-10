@@ -15,6 +15,12 @@ export type LoanBalanceBreakdown = {
   capitalPending?: number;
   /** Interés pendiente (en indefinidos: los períodos devengados hasta el que está en curso). */
   interestPending?: number;
+  /**
+   * `true` cuando NO se pudo calcular y la cifra sale de `loans.remaining_balance` (la columna
+   * guardada, que puede estar vieja y no incluir los cargos). Quien decida algo con el balance
+   * —cerrar un préstamo, por ejemplo— tiene que mirarlo.
+   */
+  fromFallback?: boolean;
 };
 
 export interface LoanBalanceLoan {
@@ -93,68 +99,49 @@ export function computeLoanBalanceBreakdown(
   const capitalPayments = data.capitalPayments || [];
   const totalCapitalPayments = sumCapitalPayments(capitalPayments);
 
-  // Paid by due_date (sum of payment.amount) - para cuotas regulares
-  const paidByDue = new Map<string, number>();
-  // Pagos aplicados a cargos: solo pagos con interest_amount ~ 0 (igual que LoanDetailsView)
-  const paidToChargesByDue = new Map<string, number>();
-  for (const p of payments) {
-    const due = (p as any)?.due_date ? String((p as any).due_date).split('T')[0] : null;
-    if (!due) continue;
-    const amt = round2(Number((p as any).amount) || 0);
-    paidByDue.set(due, round2((paidByDue.get(due) || 0) + amt));
-    if (Math.abs(Number((p as any).interest_amount || 0)) < 0.01 && amt > 0.01) {
-      paidToChargesByDue.set(due, round2((paidToChargesByDue.get(due) || 0) + amt));
-    }
+  // ──────────────────────────────────────────────────────────────────────────────────────────
+  // UN SOLO REPARTO DEL DINERO, el mismo de las tablas de amortización (`chargeAwarePayments`):
+  // los CARGOS de cada fecha cobran primero —hasta lo que valen— y el resto es dinero de cuotas.
+  //
+  // Antes cada concepto medía lo cobrado a su manera: los cargos con "el pago no trae interés" y
+  // las cuotas con "lo registrado con MI fecha de vencimiento". Dos reglas distintas sobre el
+  // mismo dinero, y ninguna de las dos era la de las tablas.
+  // ──────────────────────────────────────────────────────────────────────────────────────────
+  const chargeTotalByDue = new Map<string, number>();
+  for (const inst of installments) {
+    if (!isChargeInst(inst)) continue;
+    const d = (inst as any)?.due_date ? String((inst as any).due_date).split('T')[0] : null;
+    if (!d) continue;
+    const total = Number((inst as any).total_amount ?? (inst as any).amount ?? 0) || 0;
+    chargeTotalByDue.set(d, round2((chargeTotalByDue.get(d) || 0) + total));
   }
+  const { chargePaidByDue, regular: regularPaidEntries } =
+    splitChargeAndRegularPayments(payments as any[], chargeTotalByDue);
+  const totalRegularPaid = round2(regularPaidEntries.reduce((s, e) => s + e.amount, 0));
 
-  // Pending charges: sumar todos los cargos menos lo pagado (distribuir pagos por due_date entre cargos con misma fecha)
+  // CARGOS PENDIENTES: lo que vale cada cargo menos lo que su fecha le cobró. Cuando hay varios
+  // el mismo día, se reparten en orden (igual que `chargePaidForInstallment`).
   const chargeInstallments = installments
     .filter((inst: any) => isChargeInst(inst))
     .map((inst: any) => ({
       due: inst?.due_date ? String(inst.due_date).split('T')[0] : null,
       total: round2(Number(inst?.total_amount ?? inst?.amount ?? 0)),
-      installment_number: Number(inst?.installment_number ?? 0)
+      installment_number: Number(inst?.installment_number ?? 0),
+      // Un cargo marcado pagado está pagado, lo diga o no el desglose del pago: es la misma
+      // regla que usan las tablas (`computeInstallmentDues`).
+      isPaid: !!inst?.is_paid,
     }))
     .sort((a, b) => (a.due || '').localeCompare(b.due || '') || a.installment_number - b.installment_number);
-  const remainingPaidByDue = new Map<string, number>();
-  for (const [k, v] of paidToChargesByDue) remainingPaidByDue.set(k, v);
-  // Cuánto se llevó realmente cada fecha en CARGOS. Se necesita más abajo para no volver a
-  // contar ese mismo dinero como si hubiera pagado la cuota regular del mismo día.
-  const appliedToChargesByDue = new Map<string, number>();
+  const restoPorFecha = new Map<string, number>(chargePaidByDue);
   let pendingCharges = 0;
   for (const ch of chargeInstallments) {
-    const paid = ch.due ? (remainingPaidByDue.get(ch.due) || 0) : 0;
-    const applied = round2(Math.min(paid, ch.total));
-    pendingCharges = round2(pendingCharges + Math.max(0, round2(ch.total - applied)));
-    if (ch.due && applied > 0.01) {
-      remainingPaidByDue.set(ch.due, round2(paid - applied));
-      appliedToChargesByDue.set(ch.due, round2((appliedToChargesByDue.get(ch.due) || 0) + applied));
-    }
+    const disponible = ch.due ? (restoPorFecha.get(ch.due) || 0) : 0;
+    const aplicado = round2(Math.min(Math.max(0, disponible), ch.total));
+    if (ch.due) restoPorFecha.set(ch.due, round2(disponible - aplicado));
+    if (ch.isPaid) continue;
+    pendingCharges = round2(pendingCharges + Math.max(0, round2(ch.total - aplicado)));
   }
   pendingCharges = round2(pendingCharges);
-
-  /**
-   * Lo pagado en una fecha que corresponde a la CUOTA REGULAR de ese día.
-   *
-   * AQUÍ ESTABA EL FALLO. `paidByDue` suma todos los pagos de una fecha, cargos incluidos, y
-   * el cálculo de abajo lo usaba tal cual para decidir cuánto se había pagado de la cuota
-   * regular. Un cargo suele fecharse el mismo día que una cuota, así que al cobrarlo su
-   * importe se contaba TAMBIÉN como si hubiera saldado la cuota de esa fecha: el balance
-   * bajaba una cuota entera de más.
-   *
-   * Caso reportado: préstamo de 10,000 a 13 cuotas diarias de 836.11 con un cargo de 1,250
-   * ya cobrado. El saldo real es 8,361.02 y mostraba 7,524.91 — exactamente 836.11 menos,
-   * una cuota fantasma. Y no era un desfase de presentación: "A saldar" es la cifra con la
-   * que se liquida el préstamo.
-   *
-   * Se descuenta lo que los cargos ya consumieron de esa fecha.
-   */
-  const paidForRegular = (due: string | null): number => {
-    if (!due) return 0;
-    const total = paidByDue.get(due) || 0;
-    const toCharges = appliedToChargesByDue.get(due) || 0;
-    return round2(Math.max(0, round2(total - toCharges)));
-  };
 
   // Indefinite: base = capital actual + interés pendiente (por due_date)
   if (amort === 'indefinite') {
@@ -173,17 +160,8 @@ export function computeLoanBalanceBreakdown(
     // CARGO Y CUOTA EL MISMO DÍA (2026-10-01). Antes, todo lo cobrado en la fecha de un cargo
     // se descartaba aquí ("no contar pagos a cargos como interés"), así que el dinero cobrado de
     // más en ese día no bajaba el balance: el préstamo seguía debiendo cuotas ya pagadas. Ahora
-    // los cargos cobran primero —hasta lo que valen— y el resto es dinero de cuotas.
-    const chargeTotalByDue = new Map<string, number>();
-    for (const inst of installments) {
-      if (!isChargeInst(inst)) continue;
-      const d = (inst as any)?.due_date ? String((inst as any).due_date).split('T')[0] : null;
-      if (!d) continue;
-      const total = Number((inst as any).total_amount ?? (inst as any).amount ?? 0) || 0;
-      chargeTotalByDue.set(d, round2((chargeTotalByDue.get(d) || 0) + total));
-    }
-    const { regular: regularPaidEntries } = splitChargeAndRegularPayments(payments as any[], chargeTotalByDue);
-    const totalRegularPaid = round2(regularPaidEntries.reduce((s, e) => s + e.amount, 0));
+    // los cargos cobran primero —hasta lo que valen— y el resto es dinero de cuotas
+    // (`regularPaidEntries`, repartido arriba para las dos ramas).
 
     // El reparto se calcula ANTES del resolutor porque este lo necesita: una cuota que ya estaba
     // pagada cuando se hizo el abono conserva su importe y no se recalcula (2026-10-20).
@@ -232,35 +210,58 @@ export function computeLoanBalanceBreakdown(
     };
   }
 
-  // Fixed-term: base = capital pendiente + interés pendiente (sin cargos)
-  const capitalPaidRegular = round2(
-    installments
-      .filter((inst: any) => !isChargeInst(inst))
-      .reduce((sum: number, inst: any) => {
-        const due = inst?.due_date ? String(inst.due_date).split('T')[0] : null;
-        if (!due) return sum;
-        const totalPaid = paidForRegular(due);
-        const expectedInterest = round2(Number(inst.interest_amount || 0));
-        const expectedPrincipal = round2(Number(inst.principal_amount || 0));
-        const principalPaid = Math.min(expectedPrincipal, Math.max(0, round2(totalPaid - expectedInterest)));
-        return sum + principalPaid;
-      }, 0)
-  );
+  // ──────────────────────────────────────────────────────────────────────────────────────────
+  // PLAZO FIJO: base = capital pendiente + interés pendiente (sin cargos)
+  //
+  // FALLO REPORTADO (2026-12-10): un préstamo SALDADO —la tabla de amortización al 100%, "Total
+  // Pendiente RD$0.00", 57,464.29 pagados de 57,464.29— seguía diciendo en Detalles "Balance
+  // restante RD$10,496.60", todo de interés, y nunca se marcó como completado.
+  //
+  // POR QUÉ: aquí cada cuota solo se daba por pagada con el dinero registrado con SU MISMA fecha
+  // de vencimiento. El cliente pagó adelantado y al préstamo se le extendió el plazo, así que las
+  // fechas de los pagos ya no coinciden con las de las cuotas: el dinero estaba, pero se quedaba
+  // sin cuota a la que aplicarse y su interés seguía contándose como pendiente.
+  //
+  // Ahora el dinero de cuotas se reparte EN CASCADA entre los períodos —del más antiguo al más
+  // nuevo, sin dar a ninguno más de lo que vale—, que es la regla de "Ver cuotas" y "Ver recibos".
+  // Es el dinero el que salda una cuota, no la fecha con que se escribió el pago.
+  // ──────────────────────────────────────────────────────────────────────────────────────────
+
+  // Un período por FECHA de vencimiento: en una misma fecha puede haber más de una cuota regular
+  // (y el reparto en cascada va por fecha).
+  const regularByDue = new Map<string, { interest: number; principal: number; expected: number }>();
+  for (const inst of installments) {
+    if (isChargeInst(inst)) continue;
+    const due = (inst as any)?.due_date ? String((inst as any).due_date).split('T')[0] : null;
+    if (!due) continue;
+    const interest = round2(Number((inst as any).interest_amount || 0));
+    const principal = round2(Number((inst as any).principal_amount || 0));
+    const totalRow = round2(Number((inst as any).total_amount ?? (inst as any).amount ?? 0));
+    const prev = regularByDue.get(due) || { interest: 0, principal: 0, expected: 0 };
+    regularByDue.set(due, {
+      interest: round2(prev.interest + interest),
+      principal: round2(prev.principal + principal),
+      // Lo que vale el período: nunca menos que su propio desglose, o el interés no llegaría a 0.
+      expected: round2(prev.expected + Math.max(totalRow, round2(interest + principal))),
+    });
+  }
+
+  const periodos = [...regularByDue.entries()]
+    .map(([dueDate, v]) => ({ dueDate, expected: v.expected }))
+    .sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+  const { paidByPeriod } = allocatePaymentsToPeriods(periodos, regularPaidEntries);
+
+  let capitalPaidRegular = 0;
+  let interestPending = 0;
+  for (const [due, v] of regularByDue) {
+    const totalPaid = round2(paidByPeriod.get(due)?.paid || 0);
+    const interestPaid = Math.min(v.interest, totalPaid);
+    interestPending = round2(interestPending + Math.max(0, round2(v.interest - interestPaid)));
+    const principalPaid = Math.min(v.principal, Math.max(0, round2(totalPaid - v.interest)));
+    capitalPaidRegular = round2(capitalPaidRegular + principalPaid);
+  }
 
   const capitalPending = round2(Math.max(0, round2(Number(loan.amount || 0) - capitalPaidRegular - totalCapitalPayments)));
-
-  const interestPending = round2(
-    installments
-      .filter((inst: any) => !isChargeInst(inst))
-      .reduce((sum: number, inst: any) => {
-        const due = inst?.due_date ? String(inst.due_date).split('T')[0] : null;
-        const totalPaid = paidForRegular(due);
-        const expectedInterest = round2(Number(inst.interest_amount || 0));
-        const interestPaid = Math.min(expectedInterest, totalPaid);
-        const rem = Math.max(0, round2(expectedInterest - interestPaid));
-        return sum + rem;
-      }, 0)
-  );
 
   const baseBalance = round2(capitalPending + interestPending);
   const totalBalance = round2(baseBalance + pendingCharges);
@@ -277,7 +278,7 @@ export async function getLoanBalanceBreakdown(
     // de tragárselo en silencio (2026-10-14).
     console.error('[balance] no se pudo calcular el balance; se usa remaining_balance:', loan?.id, motivo);
     const value = round2(Number((loan as any)?.remaining_balance || 0));
-    return { baseBalance: value, pendingCharges: 0, totalBalance: value };
+    return { baseBalance: value, pendingCharges: 0, totalBalance: value, fromFallback: true };
   };
 
   const [paymentsFirstTry, installmentsRes, capitalRes] = await Promise.all([

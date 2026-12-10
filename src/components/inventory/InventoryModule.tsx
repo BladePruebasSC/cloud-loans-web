@@ -20,6 +20,8 @@ import {
   saleLineBaseWithoutItbis, sellingPriceWithItbis, stockCostWithItbis, stockValueWithItbis,
 } from '@/utils/itbis';
 import { saleAmounts } from '@/utils/saleAmounts';
+import { describeSalePaymentMethod, saleMethodLabel } from '@/utils/salePaymentMethod';
+import { buildInvoiceHtml } from '@/utils/invoiceHtml';
 import { 
   Package, 
   Plus, 
@@ -102,20 +104,9 @@ interface Movement {
   user_name?: string;
 }
 
-/** La forma de pago, en castellano. Incluye las que llegaron con la migración 20261118000000. */
-const translatePaymentMethod = (method: string | null | undefined): string => {
-  const methods: { [key: string]: string } = {
-    cash: 'Efectivo',
-    card: 'Tarjeta',
-    transfer: 'Transferencia',
-    check: 'Cheque',
-    financing: 'Financiamiento',
-    credit: 'Crédito',
-    mixed: 'Pago mixto',
-    other: 'Otro',
-  };
-  return methods[method || 'cash'] || method || 'Efectivo';
-};
+/** La forma de pago, en castellano (el mismo listado para toda la aplicación). */
+const translatePaymentMethod = (method: string | null | undefined): string =>
+  saleMethodLabel(method || 'cash');
 
 const getUnitLabelEs = (unitType: string | null | undefined, quantity: number): string => {
   const unit = String(unitType || 'unit').toLowerCase();
@@ -1900,11 +1891,13 @@ const InventoryModule = () => {
     let companyName = 'SH Computers';
     let companyAddress = '';
     let companyPhone = '';
+    // `tax_id`: el RNC que la factura enseña debajo del nombre de la empresa.
+    let companyRnc = '';
     
     try {
       const { data: companySettings } = await supabase
         .from('company_settings')
-        .select('company_name, address, phone')
+        .select('company_name, address, phone, tax_id')
         .eq('user_id', user?.id)
         .maybeSingle();
       
@@ -1912,6 +1905,7 @@ const InventoryModule = () => {
         companyName = companySettings.company_name || companyName;
         companyAddress = companySettings.address || '';
         companyPhone = companySettings.phone || '';
+        companyRnc = (companySettings as { tax_id?: string }).tax_id || '';
       }
     } catch (error) {
       console.error('Error fetching company settings:', error);
@@ -2050,16 +2044,7 @@ const InventoryModule = () => {
             <div class="field"><span class="label">Nombre:</span><span>${sale.client_name || 'Cliente General'}</span></div>
             <div class="section-title" style="margin-top:4px;">Venta</div>
             <div class="field"><span class="label">Fecha:</span><span>${sale.sale_date ? new Date(sale.sale_date).toLocaleDateString('es-DO') + ' ' + new Date(sale.sale_date).toLocaleTimeString('es-DO', { hour: '2-digit', minute: '2-digit' }) : 'N/A'}</span></div>
-            <div class="field"><span class="label">Método de Pago:</span><span>${(() => {
-              const methodNames: Record<string, string> = {
-                'cash': 'Efectivo',
-                'card': 'Tarjeta',
-                'transfer': 'Transferencia',
-                'check': 'Cheque',
-                'financing': 'Financiamiento'
-              };
-              return methodNames[sale.payment_method || 'cash'] || sale.payment_method || 'Efectivo';
-            })()}</span></div>
+            <div class="field"><span class="label">Método de Pago:</span><span>${describeSalePaymentMethod(sale)}</span></div>
           </div>
 
           <div class="divider"></div>
@@ -2091,73 +2076,37 @@ const InventoryModule = () => {
         </div>
       </body>
       </html>
-    ` : `
-      <!DOCTYPE html>
-      <html lang="es">
-      <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Factura</title>
-        <style>
-          ${pageCss}
-          body { font-family: Arial, sans-serif; font-size: 12px; color: #1f2937; }
-          .invoice { }
-          .header { display: flex; justify-content: space-between; align-items: center; padding-bottom: 12px; border-bottom: 2px solid #111827; }
-          .brand-name { font-size: 18px; font-weight: 700; }
-          .doc-type { font-size: 22px; font-weight: 700; letter-spacing: 0.5px; }
-          .doc-number { font-size: 12px; color: #374151; margin-top: 4px; }
-          .section { margin-top: 14px; border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; }
-          table { width: 100%; border-collapse: collapse; margin-top: 12px; }
-          th, td { padding: 10px; border-bottom: 1px solid #e5e7eb; }
-          thead th { background: #f9fafb; font-size: 12px; text-align: left; }
-          .right { text-align: right; }
-          .summary { border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px; margin-top: 10px; }
-          .sum-row { display: flex; justify-content: space-between; padding: 6px 0; }
-          .sum-row.total { border-top: 2px solid #111827; margin-top: 6px; padding-top: 10px; font-weight: 800; font-size: 14px; }
-        </style>
-      </head>
-      <body>
-        <div class="invoice">
-          <div class="header">
-            <div class="brand-name">${companyName}</div>
-            <div>
-              <div class="doc-type">FACTURA</div>
-              <div class="doc-number">Venta #${invoiceNumber}</div>
-            </div>
-          </div>
-          <div class="section">
-            <div><strong>Cliente:</strong> ${sale.client_name || 'Cliente General'}</div>
-            <div><strong>Fecha:</strong> ${sale.sale_date ? new Date(sale.sale_date).toLocaleDateString('es-DO') : 'N/A'}</div>
-            <div><strong>Método de pago:</strong> ${(() => {
-              const methodNames: Record<string, string> = {
-                'cash': 'Efectivo',
-                'card': 'Tarjeta',
-                'transfer': 'Transferencia',
-                'check': 'Cheque',
-                'financing': 'Financiamiento'
-              };
-              return methodNames[sale.payment_method || 'cash'] || sale.payment_method || 'Efectivo';
-            })()}</div>
-          </div>
-          <table>
-            <thead>
-              <tr>
-                <th>Descripción</th>
-                <th class="right">Cant.</th>
-                <th class="right">Precio</th>
-                <th class="right">Importe</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${itemsRows}
-            </tbody>
-          </table>
-          <div class="summary">${resumenRows(true, 'Total')}
-          </div>
-        </div>
-      </body>
-      </html>
-    `;
+    ` : buildInvoiceHtml({
+      // LA MISMA FACTURA EN HOJA QUE EL PUNTO DE VENTA (2026-12-10). Este módulo escribía su
+      // propia plantilla, con su CSS y su orden de campos: la misma venta salía distinta según
+      // desde dónde se imprimiera. Ahora la maqueta `buildInvoiceHtml`.
+      companyName,
+      companyRnc: companyRnc || undefined,
+      companyAddress: companyAddress || undefined,
+      companyPhone: companyPhone || undefined,
+      docType: 'FACTURA',
+      invoiceNumber,
+      dateLabel: sale.sale_date
+        ? `${new Date(sale.sale_date).toLocaleDateString('es-DO')} ${new Date(sale.sale_date).toLocaleTimeString('es-DO', { hour: '2-digit', minute: '2-digit' })}`
+        : new Date().toLocaleDateString('es-DO'),
+      customerName: sale.client_name || 'Cliente General',
+      paymentLabel: describeSalePaymentMethod(sale),
+      condition: String((sale as any).sale_type || '').toLowerCase() === 'credit' ? 'Crédito' : 'Contado',
+      lines: sale.details.map((detail, i) => ({
+        name: detail.product?.name || 'Producto desconocido',
+        quantity: detail.quantity,
+        unitPrice: resumen.lines[i]?.unitCharged ?? 0,
+        discountPercent: resumen.lines[i]?.discountPercent ?? 0,
+        total: resumen.lines[i]?.total ?? 0,
+      })),
+      listBase: resumen.listBase,
+      discount: resumen.discount,
+      discountPercent: resumen.discountPercent,
+      base: subtotal,
+      tax: totalTax,
+      total: subtotal + totalTax,
+      notes: sale.notes || undefined,
+    });
 
     const printWindow = window.open('', '_blank');
     if (printWindow) {
@@ -2283,7 +2232,7 @@ const InventoryModule = () => {
     doc.setFont('helvetica', 'bold');
     doc.text('Método de pago:', margin, yPos);
     doc.setFont('helvetica', 'normal');
-    doc.text(translatePaymentMethod(sale.payment_method), margin + 40, yPos);
+    doc.text(describeSalePaymentMethod(sale), margin + 40, yPos);
     yPos += 10;
 
     // Agregar tabla con autoTable
@@ -3061,7 +3010,7 @@ const InventoryModule = () => {
                           <div className="text-sm text-gray-600 space-y-1">
                             <p><span className="font-medium">Fecha:</span> {sale.sale_date ? new Date(sale.sale_date).toLocaleDateString('es-DO') : 'N/A'}</p>
                             <p><span className="font-medium">Cliente:</span> {sale.client_name || 'Cliente General'}</p>
-                            <p><span className="font-medium">Método de pago:</span> {translatePaymentMethod(sale.payment_method)}</p>
+                            <p><span className="font-medium">Método de pago:</span> {describeSalePaymentMethod(sale)}</p>
                             {sale.notes && <p><span className="font-medium">Notas:</span> {sale.notes}</p>}
                           </div>
                         </div>
@@ -3660,7 +3609,7 @@ const InventoryModule = () => {
                 </div>
                 <div>
                   <Label className="text-sm text-gray-600">Método de Pago</Label>
-                  <p className="font-medium">{translatePaymentMethod(selectedSale.payment_method)}</p>
+                  <p className="font-medium">{describeSalePaymentMethod(selectedSale)}</p>
                 </div>
                 {selectedSale.notes && (
                   <div className="col-span-2">

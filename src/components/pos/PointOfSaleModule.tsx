@@ -20,7 +20,12 @@ import {
 import { computePosFinancing } from '@/utils/posFinancing';
 import { cartLineAmounts } from '@/utils/posCartLine';
 import { downloadInvoicePdf, type InvoiceFormat } from '@/utils/posInvoicePdf';
+import { buildInvoiceHtml, type InvoiceDocData } from '@/utils/invoiceHtml';
 import { cardPaymentIssue, paymentDetailsForSale } from '@/utils/posPaymentSplits';
+import {
+  describeLiveSplits, hasFinancingSplit, legacySaleMethodForSplits, mixedPaymentNote,
+  notesWithPaymentNote, realSplits, saleMethodForSplits,
+} from '@/utils/salePaymentMethod';
 import { findMissingColumn } from '@/utils/supabaseErrors';
 import {
   addPeriodsToDate, formatDateLocalIso, getFrequencyLabel, getFrequencyName,
@@ -253,7 +258,8 @@ export const PointOfSaleModule = () => {
     company_name: 'Cloud Loans',
     address: 'Dirección de la empresa',
     phone: 'Tel.: 000-000-0000',
-    email: 'info@empresa.com'
+    email: 'info@empresa.com',
+    tax_id: '',
   });
 
   const [saleData, setSaleData] = useState<SaleData>({
@@ -480,7 +486,8 @@ export const PointOfSaleModule = () => {
       ,
         supabase
           .from('company_settings')
-          .select('company_name,address,phone,email')
+          // `tax_id`: el RNC que la factura enseña debajo del nombre de la empresa.
+          .select('company_name,address,phone,email,tax_id')
           .eq('user_id', companyId || user.id)
           .maybeSingle()
       ]);
@@ -498,7 +505,8 @@ export const PointOfSaleModule = () => {
           company_name: companyRes.data.company_name || companyInfo.company_name,
           address: companyRes.data.address || companyInfo.address,
           phone: companyRes.data.phone || companyInfo.phone,
-          email: companyRes.data.email || companyInfo.email
+          email: companyRes.data.email || companyInfo.email,
+          tax_id: (companyRes.data as { tax_id?: string }).tax_id || '',
         });
       }
     } catch (error) {
@@ -874,23 +882,33 @@ export const PointOfSaleModule = () => {
     const persistSale = async () => {
       let saleSaved = false;
       try {
-          // Para financiamiento, usar 'cash' como payment_method y 'credit' como sale_type
-          // (los constraints solo permiten valores específicos)
-          const paymentMethodSeguro = saleData.paymentMethod?.type === 'financing' ? 'cash' : (saleData.paymentMethod?.id || 'cash');
           const saleType = saleData.paymentMethod?.type === 'financing' ? 'credit' : (saleData.saleType || 'cash');
 
           // LA FORMA DE PAGO REAL (2026-11-18). La tabla solo admitía efectivo/tarjeta/
           // transferencia/cheque, así que una venta FINANCIADA se guardaba como EFECTIVO y en los
           // reportes salía mezclada con las de contado; y una venta pagada con dos formas solo
           // dejaba rastro de la primera. Con la migración `20261118000000` se admiten también
-          // 'financing' y 'mixed', y el reparto va en `payment_details`. Si la base todavía no
-          // tiene esa migración, el insert se reintenta con el valor de siempre.
+          // 'financing' y 'mixed', y el reparto va en `payment_details`.
           const cobros = (saleData.paymentSplits || []).filter(s => (s.amount || 0) > 0.005);
           const hayFinanciamiento = saleData.paymentMethod?.type === 'financing'
-            || cobros.some(s => s.method?.type === 'financing');
+            || hasFinancingSplit(cobros);
           const paymentMethod = hayFinanciamiento
             ? 'financing'
-            : cobros.length > 1 ? 'mixed' : (cobros[0]?.method?.id || paymentMethodSeguro);
+            : saleMethodForSplits(cobros, saleData.paymentMethod?.id || 'cash');
+
+          // Y SI LA BASE NO ADMITE ESOS VALORES (le falta la migración), la forma que MÁS DINERO
+          // puso, no 'cash' a ciegas.
+          //
+          // FALLO REPORTADO (2026-12-10): "las ventas hechas en el POS está marcando todas como
+          // efectivo". El reintento ponía `saleData.paymentMethod?.id || 'cash'` y ese campo es
+          // el método único de antes de los pagos partidos: hoy SIEMPRE vale `null`, así que toda
+          // venta que pasara por el reintento quedaba marcada EFECTIVO, cobrada como fuera.
+          const paymentMethodSeguro = hayFinanciamiento
+            ? 'cash' // el CHECK viejo no admite 'financing'; el `sale_type` ya dice 'credit'
+            : legacySaleMethodForSplits(cobros, saleData.paymentMethod?.id || 'cash');
+          // El reparto completo, para dejarlo escrito en las notas: una columna que toda base
+          // tiene. Así no se pierde aunque falte `payment_details`.
+          const notasConReparto = notesWithPaymentNote(saleData.notes, mixedPaymentNote(cobros));
           // Con los datos de cada cobro dentro (2026-11-25): el tipo de tarjeta y los últimos 4
           // que el formulario exige, el banco y la referencia de una transferencia, el número de
           // un cheque. Antes se guardaba solo `{method, label, amount}` y todo eso se perdía al
@@ -946,10 +964,11 @@ export const PointOfSaleModule = () => {
             .single();
 
           if (saleError && (findMissingColumn(saleError) || (saleError as any)?.code === '23514')) {
-            console.warn('[venta] la base no tiene las columnas del desglose; se guarda sin ellas:', saleError.message);
+            console.warn('[venta] la base no tiene las columnas del desglose; se guarda sin ellas '
+              + 'y el reparto del cobro va en las notas:', saleError.message);
             ({ data: saleInsert, error: saleError } = await supabase
               .from('sales')
-              .insert([ventaBase])
+              .insert([{ ...ventaBase, notes: notasConReparto }])
               .select()
               .single());
           }
@@ -1077,7 +1096,13 @@ export const PointOfSaleModule = () => {
                 list_unit_price, discount_amount, discount_percent, subtotal, tax_amount,
                 payment_details, unit_cost, ...resto
               } = row;
-              return { ...resto, payment_method: paymentMethodSeguro };
+              // La forma que más dinero puso, y el reparto en las notas: sin
+              // `payment_details`, es el único sitio donde queda constancia.
+              return {
+                ...resto,
+                payment_method: paymentMethodSeguro,
+                ...(notasConReparto ? { notes: notasConReparto } : {}),
+              };
             });
             ({ error: simpleError } = await supabase.from('sales').insert(sinExtras));
           }
@@ -1284,6 +1309,80 @@ export const PointOfSaleModule = () => {
     void persistSale();
   };
 
+  /**
+   * LA FACTURA DE LA VENTA, en un solo sitio.
+   *
+   * Antes la armaban por separado el botón de imprimir (su propio HTML, con su CSS) y el de
+   * descargar PDF, así que la misma venta salía distinta según el botón y cada arreglo había que
+   * hacerlo dos veces. Ahora las dos salidas parten de aquí: la hoja la maqueta
+   * `buildInvoiceHtml` y el PDF `posInvoicePdf`, con la misma forma.
+   */
+  const facturaDeLaVenta = (
+    venta: SaleData,
+    items: CartItem[],
+    format: 'A4' | 'POS80' | 'POS58' = 'A4',
+  ): InvoiceDocData => {
+    const resumen = invoiceSummary(items);
+    // Una venta ya registrada puede traer sus totales y el carrito vacío: entonces se enseñan
+    // los guardados.
+    const vacio = resumen.total < 0.005 && (venta.total || 0) > 0;
+
+    const enEfectivo = (venta.paymentSplits || [])
+      .filter((split: any) => split.method?.type === 'cash')
+      .reduce((sum: number, split: any) => sum + (split.amount || 0), 0);
+    const cambio = enEfectivo > (venta.total || 0)
+      ? enEfectivo - (venta.total || 0)
+      : (venta.change || 0);
+
+    const condicion = venta.saleType === 'credit'
+      ? 'Crédito'
+      : venta.saleType === 'financing' ? 'Financiamiento' : 'Contado';
+
+    const ahora = new Date();
+
+    return {
+      companyName: companyInfo.company_name || 'Mi Empresa',
+      companyRnc: companyInfo.tax_id || undefined,
+      companyAddress: companyInfo.address || undefined,
+      companyPhone: companyInfo.phone || undefined,
+      // En un ticket térmico el correo roba un renglón y no hace falta.
+      companyEmail: format === 'A4' ? (companyInfo.email || undefined) : undefined,
+      docType: 'FACTURA',
+      number: venta.ncfNumber ? `NCF: ${venta.ncfType || '01'}-${venta.ncfNumber}` : undefined,
+      dateLabel: `${ahora.toLocaleDateString('es-DO')} ${ahora.toLocaleTimeString('es-DO', { hour: '2-digit', minute: '2-digit' })}`,
+      customerName: venta.customer?.full_name || 'Cliente General',
+      customerPhone: venta.customer?.phone || undefined,
+      customerAddress: venta.customer?.address || undefined,
+      customerRnc: (venta.customer as any)?.rnc || undefined,
+      seller: user?.email || 'Cajero',
+      condition: condicion,
+      // Sin cobros registrados no se escribe la línea (antes salía siempre vacía: leía
+      // `paymentMethod`, el método único que hoy no se usa).
+      paymentLabel: realSplits(venta.paymentSplits).length > 0
+        ? describeLiveSplits(venta.paymentSplits)
+        : undefined,
+      lines: items.map((item: CartItem) => {
+        const linea = lineAmounts(item);
+        return {
+          name: item.product.name,
+          quantity: item.quantity,
+          unitPrice: linea.unitCharged,
+          discountPercent: linea.discountPercent,
+          total: linea.total,
+        };
+      }),
+      listBase: resumen.listBase,
+      discount: vacio ? 0 : resumen.discount,
+      discountPercent: resumen.discountPercent,
+      base: vacio ? (venta.subtotal || 0) : resumen.base,
+      tax: vacio ? (venta.tax || 0) : resumen.tax,
+      total: vacio ? (venta.total || 0) : resumen.total,
+      received: enEfectivo,
+      change: cambio,
+      notes: venta.notes || undefined,
+    };
+  };
+
   const generateReceipt = (format: 'A4' | 'POS80' | 'POS58' = receiptFormat, onAfterPrint?: () => void) => {
     // Usar receiptData si está disponible (datos guardados antes de limpiar), sino usar saleData
     const dataToUse = receiptData || saleData;
@@ -1292,7 +1391,6 @@ export const PointOfSaleModule = () => {
     const companyAddress = companyInfo.address;
     const companyPhone = companyInfo.phone;
     const companyEmail = companyInfo.email;
-    const cashier = companyName;
     const money = (n: number) => new Intl.NumberFormat('es-DO', { style: 'currency', currency: 'DOP' }).format(n || 0);
     
     const isThermal = format === 'POS80' || format === 'POS58';
@@ -1341,13 +1439,6 @@ export const PointOfSaleModule = () => {
               </tr>
             `;
         }).join('');
-
-    const customerExtra = dataToUse.customer && !isThermal
-      ? `
-        <div class="field"><span class="label">Teléfono</span><span class="value">${dataToUse.customer.phone || '—'}</span></div>
-        ${dataToUse.customer.address ? `<div class="field" style="grid-column: 1 / span 2"><span class="label">Dirección</span><span class="value">${dataToUse.customer.address}</span></div>` : ''}
-      `
-      : '';
 
     // CSS específico para cada formato
     const pageCss = format === 'A4'
@@ -1434,7 +1525,7 @@ export const PointOfSaleModule = () => {
             ${saleData.customer?.phone ? `<div class="field"><span class="label">Teléfono:</span><span>${saleData.customer.phone}</span></div>` : ''}
             <div class="section-title" style="margin-top:4px;">Venta</div>
             <div class="field"><span class="label">Fecha:</span><span>${new Date().toLocaleDateString('es-DO')} ${new Date().toLocaleTimeString('es-DO', { hour: '2-digit', minute: '2-digit' })}</span></div>
-            <div class="field"><span class="label">Método de Pago:</span><span>${saleData.paymentSplits.map(s => s.method.name).join(', ') || saleData.paymentMethod?.name || 'Efectivo'}</span></div>
+            <div class="field"><span class="label">Método de Pago:</span><span>${describeLiveSplits(dataToUse.paymentSplits)}</span></div>
             ${(() => {
               const dataToUseForChange = receiptData || saleData;
               const cashPayments = dataToUseForChange.paymentSplits?.filter((split: any) => split.method.type === 'cash') || [];
@@ -1482,128 +1573,7 @@ ${invoiceSummaryRows(itemsToShow, money, { fallback: dataToUse })}
         </div>
       </body>
       </html>
-    ` : `
-      <!DOCTYPE html>
-      <html lang="es">
-      <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Factura</title>
-        <style>
-          ${pageCss}
-          body { font-family: Arial, sans-serif; font-size: 12px; color: #1f2937; }
-          .invoice { }
-          .row { display: flex; gap: 16px; }
-          .col { flex: 1; }
-          .header { display: flex; justify-content: space-between; align-items: center; padding-bottom: 12px; border-bottom: 2px solid #111827; }
-          .brand { display: flex; align-items: center; gap: 12px; }
-          .brand-logo { width: 48px; height: 48px; background: #e5e7eb; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-weight: bold; color: #374151; }
-          .brand-text { line-height: 1.2; }
-          .brand-name { font-size: 18px; font-weight: 700; }
-          .brand-meta { font-size: 11px; color: #6b7280; }
-          .doc-title { text-align: right; }
-          .doc-type { font-size: 22px; font-weight: 700; letter-spacing: 0.5px; }
-          .doc-number { font-size: 12px; color: #374151; margin-top: 4px; }
-          .section { margin-top: 14px; border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; }
-          .section-title { font-size: 12px; font-weight: 700; color: #111827; margin-bottom: 8px; text-transform: uppercase; }
-          .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 16px; }
-          .field { display: flex; justify-content: space-between; gap: 8px; }
-          .label { color: #6b7280; }
-          .value { font-weight: 600; color: #111827; }
-          table { width: 100%; border-collapse: collapse; margin-top: 12px; }
-          th, td { padding: 10px; border-bottom: 1px solid #e5e7eb; }
-          thead th { background: #f9fafb; font-size: 12px; text-align: left; color: #374151; border-top: 1px solid #e5e7eb; border-bottom: 2px solid #e5e7eb; }
-          tbody td { font-size: 12px; vertical-align: top; }
-          .right { text-align: right; }
-          .totals { width: 100%; margin-top: 10px; display: grid; grid-template-columns: 1fr 260px; gap: 16px; }
-          .notes { border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px; font-size: 12px; color: #374151; min-height: 72px; }
-          .summary { border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px; }
-          .sum-row { display: flex; justify-content: space-between; padding: 6px 0; }
-          .sum-row.total { border-top: 2px solid #111827; margin-top: 6px; padding-top: 10px; font-weight: 800; font-size: 14px; }
-          .footer { margin-top: 16px; font-size: 11px; color: #6b7280; display: flex; justify-content: space-between; align-items: center; }
-        </style>
-      </head>
-      <body>
-        <div class="invoice">
-        <div class="header">
-            <div class="brand">
-              <div class="brand-logo">CL</div>
-              <div class="brand-text">
-                <div class="brand-name">${companyName}</div>
-                <div class="brand-meta">${companyAddress} · ${companyPhone}</div>
-              </div>
-            </div>
-            <div class="doc-title">
-              <div class="doc-type">FACTURA</div>
-              <div class="doc-number">NCF: ${invoiceNumber}</div>
-            </div>
-        </div>
-
-          <div class="row" style="margin-top:12px;">
-            <div class="col section">
-              <div class="section-title">Datos del Cliente</div>
-              <div class="grid-2">
-                <div class="field"><span class="label">Nombre</span><span class="value">${saleData.customer?.full_name || 'Cliente General'}</span></div>
-                <div class="field"><span class="label">Fecha</span><span class="value">${new Date().toLocaleDateString('es-DO')}</span></div>
-                ${customerExtra}
-          </div>
-          </div>
-            <div class="col section">
-              <div class="section-title">Detalles</div>
-              <div class="grid-2">
-                <div class="field"><span class="label">Vendedor</span><span class="value">${cashier}</span></div>
-                <div class="field"><span class="label">Condición</span><span class="value">${saleData.saleType === 'cash' ? 'Contado' : saleData.saleType === 'credit' ? 'Crédito' : 'Financiamiento'}</span></div>
-                <div class="field"><span class="label">Método de pago</span><span class="value">${saleData.paymentMethod?.name || '—'}</span></div>
-                ${(() => {
-                  const dataToUseForChange = receiptData || saleData;
-                  const cashPayments = dataToUseForChange.paymentSplits?.filter((split: any) => split.method.type === 'cash') || [];
-                  const totalCashPaid = cashPayments.reduce((sum: number, split: any) => sum + split.amount, 0);
-                  const calculatedChange = totalCashPaid > dataToUseForChange.total ? totalCashPaid - dataToUseForChange.total : (dataToUseForChange.change || 0);
-                  if (calculatedChange > 0 && totalCashPaid > 0) {
-                    return `
-                      <div class="field"><span class="label">Recibido (Efectivo)</span><span class="value">${money(totalCashPaid)}</span></div>
-                      <div class="field"><span class="label">Cambio a Devolver</span><span class="value">${money(calculatedChange)}</span></div>
-                    `;
-                  }
-                  return '<div class="field"><span class="label">Cambio</span><span class="value">—</span></div>';
-                })()}
-          </div>
-          </div>
-        </div>
-
-          <table>
-          <thead>
-            <tr>
-                <th style="width:45%">Descripción</th>
-                <th class="right" style="width:10%">Cant.</th>
-                <th class="right" style="width:15%">Precio</th>
-                <th class="right" style="width:15%">Desc.</th>
-                <th class="right" style="width:15%">Importe</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${itemsRows}
-          </tbody>
-        </table>
-
-          <div class="totals">
-            <div class="notes">
-              <div style="font-weight:700; margin-bottom:6px;">Notas</div>
-              ${saleData.notes || '—'}
-          </div>
-            <div class="summary">
-${invoiceSummaryRows(itemsToShow, money, { colon: false, totalLabel: 'Total a Pagar', fallback: dataToUse })}
-          </div>
-        </div>
-
-        <div class="footer">
-            <div>Gracias por su preferencia</div>
-            <div>Generado el ${new Date().toLocaleDateString('es-DO')} ${new Date().toLocaleTimeString('es-DO')}</div>
-          </div>
-        </div>
-      </body>
-      </html>
-    `;
+    ` : buildInvoiceHtml(facturaDeLaVenta(dataToUse, itemsToShow, format));
 
     const printWindow = window.open('', '_blank');
     if (printWindow) {
@@ -1637,58 +1607,8 @@ ${invoiceSummaryRows(itemsToShow, money, { colon: false, totalLabel: 'Total a Pa
       ? receiptData.items
       : (saleData.items && saleData.items.length > 0 ? saleData.items : cart);
 
-    const resumen = invoiceSummary(itemsToShow);
-    const vacio = resumen.total < 0.005 && (dataToUse.total || 0) > 0;
-
-    // Lo recibido en efectivo y el cambio, igual que en la factura impresa.
-    const enEfectivo = (dataToUse.paymentSplits || [])
-      .filter((split: any) => split.method?.type === 'cash')
-      .reduce((sum: number, split: any) => sum + (split.amount || 0), 0);
-    const cambio = enEfectivo > (dataToUse.total || 0)
-      ? enEfectivo - (dataToUse.total || 0)
-      : (dataToUse.change || 0);
-
-    const condicion = dataToUse.saleType === 'credit'
-      ? 'Crédito'
-      : dataToUse.saleType === 'financing' ? 'Financiamiento' : 'Contado';
-
-    const factura = {
-      companyName: companyInfo.company_name || 'Mi Empresa',
-      companyAddress: companyInfo.address || undefined,
-      companyPhone: companyInfo.phone || undefined,
-      companyEmail: receiptFormat === 'A4' ? (companyInfo.email || undefined) : undefined,
-      docType: 'FACTURA',
-      number: dataToUse.ncfNumber
-        ? `NCF: ${dataToUse.ncfType || '01'}-${dataToUse.ncfNumber}`
-        : undefined,
-      dateLabel: `${new Date().toLocaleDateString('es-DO')} ${new Date().toLocaleTimeString('es-DO', { hour: '2-digit', minute: '2-digit' })}`,
-      customerName: dataToUse.customer?.full_name || 'Cliente General',
-      customerPhone: dataToUse.customer?.phone || undefined,
-      customerAddress: dataToUse.customer?.address || undefined,
-      customerRnc: (dataToUse.customer as any)?.rnc || undefined,
-      seller: user?.email || 'Cajero',
-      condition: condicion,
-      paymentLabel: dataToUse.paymentMethod?.name || undefined,
-      lines: itemsToShow.map((item: CartItem) => {
-        const linea = lineAmounts(item);
-        return {
-          name: item.product.name,
-          quantity: item.quantity,
-          unitPrice: linea.unitCharged,
-          discountPercent: linea.discountPercent,
-          total: linea.total,
-        };
-      }),
-      listBase: resumen.listBase,
-      discount: vacio ? 0 : resumen.discount,
-      discountPercent: resumen.discountPercent,
-      base: vacio ? (dataToUse.subtotal || 0) : resumen.base,
-      tax: vacio ? (dataToUse.tax || 0) : resumen.tax,
-      total: vacio ? (dataToUse.total || 0) : resumen.total,
-      received: enEfectivo,
-      change: cambio,
-      notes: dataToUse.notes || undefined,
-    };
+    // La MISMA factura que se imprime (`facturaDeLaVenta`), solo que maquetada en PDF.
+    const factura = facturaDeLaVenta(dataToUse, itemsToShow, receiptFormat);
 
     try {
       await downloadInvoicePdf(factura, receiptFormat as InvoiceFormat);
